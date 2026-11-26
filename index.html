@@ -321,6 +321,7 @@
       <div class="card">
         <table id="deptCompareTable"></table>
       </div>
+      <div id="deptProjectSummary" style="display:none;"></div>
 
       <div class="section-title" style="display:flex; justify-content:space-between; align-items:center;">
         <span>Budget Detail — every account, every month</span>
@@ -459,6 +460,7 @@
         <div class="card">
           <table id="builderCompareTable"></table>
         </div>
+        <div id="builderProjectSummary" style="display:none;"></div>
 
         <div class="section-title">Budget Detail — every account, every month</div>
         <div class="card">
@@ -654,6 +656,17 @@
       </div>
 
       <div class="card" style="max-width:760px; margin-top:18px;">
+        <div style="font-weight:800; margin-bottom:4px;">📁 Projects</div>
+        <p style="color:var(--muted); font-size:12.5px; line-height:1.8; margin:0 0 12px;">Projects tracked inside the Projects department (one per line). The name must match the project's tag or analytic account in Odoo (the match ignores case and spaces). Actuals are split by project automatically on sync; budget lines get a project choice.</p>
+        <textarea id="projectNamesText" rows="4" style="width:100%; font-family:'Manrope',sans-serif; border:1px solid var(--line); border-radius:8px; padding:10px; font-size:13.5px;"></textarea>
+        <div style="display:flex; gap:10px; margin-top:12px; flex-wrap:wrap;">
+          <button class="btn gold" onclick="saveProjectNames_()">Save projects</button>
+          <button class="btn ghost" onclick="checkOdooProjects_()">🔍 Check how projects are set up in Odoo</button>
+        </div>
+        <pre id="odooProjectInfo" style="display:none; margin-top:12px; background:#F6F4FF; border-radius:10px; padding:12px; font-size:12px; white-space:pre-wrap; max-height:320px; overflow:auto;"></pre>
+      </div>
+
+      <div class="card" style="max-width:760px; margin-top:18px;">
         <div style="font-weight:800; margin-bottom:4px;">👥 Users and access</div>
         <p style="color:var(--muted); font-size:12.5px; line-height:1.8; margin:0 0 12px;">Only people listed here can sign in. <b>Departments</b>: <span class="mono">*</span> for all, or department names separated by commas exactly as they appear in the tool (e.g. <span class="mono">Marketing dep.</span>). Roles: <b>admin</b> (everything), <b>editor</b> (edit own departments), <b>viewer</b> (read only).</p>
         <table id="usersTable"></table>
@@ -682,6 +695,7 @@
     <select id="lineDept"></select>
     <label style="margin-top:10px;">GL Account name</label>
     <input id="lineGL" placeholder="e.g. 625000 Dues and Subscriptions">
+    <div id="lineProjectWrap" style="display:none; margin-top:10px;"><label>Project (leave on "General" for department-level costs)</label><select id="lineProject"></select></div>
     <label style="margin-top:10px;">Account type</label>
     <select id="lineCategory">
       <option value="Revenue">Revenue</option>
@@ -714,6 +728,7 @@
     <p style="color:var(--muted); font-size:13px; margin-top:-8px;">This is added to your department's current budget right away — no approval needed for the current year.</p>
     <label>GL Account name</label>
     <input id="deptLineGL" placeholder="e.g. 625000 Dues and Subscriptions">
+    <div id="deptLineProjectWrap" style="display:none; margin-top:10px;"><label>Project (leave on "General" for department-level costs)</label><select id="deptLineProject"></select></div>
     <label style="margin-top:10px;">Account type</label>
     <select id="deptLineCategory">
       <option value="Revenue">Revenue</option>
@@ -915,10 +930,20 @@ async function wCall(action, payload){
 }
 function splitGl_(s){
   s = String(s||'').trim();
+  let proj = '';
+  const pm = /\s*\u2039([^\u203A]+)\u203A\s*$/.exec(s);
+  if(pm){ proj = pm[1]; s = s.slice(0, pm.index).trim(); }
   const m = /^(\d{3,})\s*(.*)$/.exec(s);
-  return m ? { gl:m[1], name:m[2] } : { gl:s, name:'' };
+  const out = m ? { gl:m[1], name:m[2] } : { gl:s, name:'' };
+  if(proj) out.gl += '|'+proj;
+  return out;
 }
-function glLabel_(gl, name){ return name ? (gl+' '+name) : gl; }
+function glLabel_(gl, name){
+  const parts = String(gl).split('|'); const code = parts[0], proj = parts[1] || '';
+  const base = name ? (code+' '+name) : code;
+  return proj ? (base+' \u2039'+proj+'\u203A') : base;
+}
+function projOf_(label){ const m = /\u2039([^\u203A]+)\u203A\s*$/.exec(String(label||'')); return m ? m[1] : ''; }
 async function workerPostLogin(){
   try{
     try{ STATE.settings = await wCall('getSettings'); }catch(e){ STATE.settings = {}; }
@@ -1015,7 +1040,7 @@ async function apiGet(params){
     const dept = q.get('dept');
     const rows = await wCall('getInitiativeLinks',{ year:Number(q.get('year')), dept });
     const labelByCode = {};
-    STATE.budget.filter(r=>r.Dept===dept).forEach(r=>{ labelByCode[glCode_(r.GLAccount)] = r.GLAccount; });
+    STATE.budget.filter(r=>r.Dept===dept).forEach(r=>{ labelByCode[splitGl_(r.GLAccount).gl] = r.GLAccount; });
     const links = {};
     rows.forEach(r=>{ const k = labelByCode[r.gl] || r.gl; (links[k] = links[k] || []).push(r.initiative); });
     return { links };
@@ -1535,6 +1560,7 @@ function renderDeptView(dept){
 
   const html = buildCompareTableHtml_(dept, b, a, deptExpand, 'toggleAllAccounts', 'toggleDeptRevenue', 'toggleAccountMonths');
   document.getElementById('deptCompareTable').innerHTML = html || `<tr><td>${emptyState('No data')}</td></tr>`;
+  renderProjectSummary_(dept, 'deptProjectSummary', b, a);
   document.getElementById('nextYearSuggestionWrap').style.display='none';
   document.getElementById('itemLevelWrap').style.display='none';
   loadDraft_('d');
@@ -1552,6 +1578,7 @@ function renderDeptBudgetDetailTable(dept, budgetRows){
 // ---------- Department head: add a brand-new budget line item ----------
 function openDeptAddLineModal(){
   document.getElementById('deptLineGL').value = '';
+  fillProjectSelect_('deptLineProject', STATE.unlockedDept);
   document.getElementById('deptLineCategory').value = 'Opex';
   document.getElementById('deptLineAnnualTotal').value = '';
   document.getElementById('deptLineMonths').innerHTML = MONTHS.map((m,i)=>
@@ -1571,7 +1598,8 @@ function fillDeptLineEqual(){
   document.querySelectorAll('.deptLineMonthInput').forEach(inp=>inp.value = per);
 }
 async function saveDeptAddLine(){
-  const gl = document.getElementById('deptLineGL').value.trim();
+  let gl = document.getElementById('deptLineGL').value.trim();
+  gl = withProject_(gl, 'deptLineProject');
   if(!gl){ toast('Enter a GL account name'); return; }
   const accountType = document.getElementById('deptLineCategory').value;
   const monthlyAmounts = Array.from(document.querySelectorAll('.deptLineMonthInput')).map(inp=>parseFloat(inp.value)||0);
@@ -1894,6 +1922,7 @@ function allDeptNames_(){
 }
 function renderSettingsPage(){
   syncInitiativesToggle_();
+  { const t = document.getElementById('projectNamesText'); if(t) t.value = projectNames_().join('\n'); }
   const sel = document.getElementById('initDeptSelect'); if(!sel) return;
   const cur = sel.value;
   sel.innerHTML = allDeptNames_().map(d=>`<option value="${d.replace(/"/g,'&quot;')}">${d}</option>`).join('');
@@ -2504,6 +2533,66 @@ function toggleInitLocal_(){
   applyInitVis_();
 }
 
+// ---------- Projects (dimension inside the Projects department) ----------
+function projectNames_(){
+  const v = (STATE.settings && STATE.settings.project_names) || 'Talimia 1.4M\nMOC P.Arts';
+  return v.split(/[\n,;]+/).map(s=>s.trim()).filter(Boolean);
+}
+function isProjectDept_(d){ return ['project','projects'].includes(normDeptKey_(d)); }
+function fillProjectSelect_(id, dept){
+  const w = document.getElementById(id+'Wrap'), s = document.getElementById(id); if(!w||!s) return;
+  const on = isProjectDept_(dept);
+  w.style.display = on ? 'block' : 'none';
+  s.innerHTML = '<option value="">General (no specific project)</option>' + projectNames_().map(p=>`<option>${p}</option>`).join('');
+}
+function withProject_(gl, selId){
+  const s = document.getElementById(selId);
+  const p = s && s.parentElement.style.display!=='none' ? s.value : '';
+  return (p && !projOf_(gl)) ? (gl+' ‹'+p+'›') : gl;
+}
+function renderProjectSummary_(dept, wrapId, budgetRows, actualRows){
+  const wrap = document.getElementById(wrapId); if(!wrap) return;
+  if(!isProjectDept_(dept)){ wrap.style.display='none'; wrap.innerHTML=''; return; }
+  const agg = {};
+  const touch = (p)=> agg[p] = agg[p] || { rb:0, ra:0, cb:0, ca:0 };
+  budgetRows.forEach(r=>{ const p = projOf_(r.GLAccount) || 'General'; const o = touch(p); if(isRevenueGL(r.GLAccount)) o.rb += Number(r.Amount||0); else o.cb += Number(r.Amount||0); });
+  actualRows.forEach(r=>{ const p = projOf_(r.GLAccount) || 'General'; const o = touch(p); if(isRevenueGL(r.GLAccount)) o.ra += Number(r.Amount||0); else o.ca += Number(r.Amount||0); });
+  const names = Object.keys(agg).sort((a,b)=> a==='General' ? 1 : b==='General' ? -1 : a.localeCompare(b));
+  if(names.length<=1 && !names.some(n=>n!=='General')){ wrap.style.display='block'; wrap.innerHTML = '<div class="section-title">By project</div><div class="card" style="color:var(--muted); font-size:13px;">No project-tagged lines yet. When adding a budget line for this department, choose its project. Actuals are split automatically from Odoo.</div>'; return; }
+  const t = {rb:0,ra:0,cb:0,ca:0};
+  let html = `<div class="section-title">By project</div><div class="card"><div style="overflow-x:auto;"><table style="min-width:900px;">
+    <tr><th>Project</th><th class="num">Revenue budget</th><th class="num">Revenue actual</th><th class="num">Cost budget</th><th class="num">Cost actual</th><th class="num">Margin budget</th><th class="num">Margin actual</th><th class="num">Margin % actual</th></tr>`;
+  names.forEach(n=>{
+    const o = agg[n]; Object.keys(t).forEach(k=>t[k]+=o[k]);
+    const mb = o.rb-o.cb, ma = o.ra-o.ca, pct = o.ra ? (ma/o.ra*100).toFixed(1)+'%' : '—';
+    html += `<tr><td style="font-weight:700;">${n==='General' ? 'General (department-level)' : n}</td><td class="num mono">${fmt(o.rb)}</td><td class="num mono">${fmt(o.ra)}</td><td class="num mono">${fmt(o.cb)}</td><td class="num mono">${fmt(o.ca)}</td><td class="num mono">${fmt(mb)}</td><td class="num mono">${fmt(ma)}</td><td class="num mono">${pct}</td></tr>`;
+  });
+  const mbT = t.rb-t.cb, maT = t.ra-t.ca;
+  html += `<tr style="font-weight:800; border-top:2px solid var(--line);"><td>Total department</td><td class="num mono">${fmt(t.rb)}</td><td class="num mono">${fmt(t.ra)}</td><td class="num mono">${fmt(t.cb)}</td><td class="num mono">${fmt(t.ca)}</td><td class="num mono">${fmt(mbT)}</td><td class="num mono">${fmt(maT)}</td><td class="num mono">${t.ra ? (maT/t.ra*100).toFixed(1)+'%' : '—'}</td></tr></table></div></div>`;
+  wrap.innerHTML = html; wrap.style.display='block';
+}
+
+async function saveProjectNames_(){
+  const v = document.getElementById('projectNamesText').value.split('\n').map(s=>s.trim()).filter(Boolean).join('\n');
+  const res = await apiPost({ action:'setSetting', key:'project_names', value:v });
+  toast(res.ok ? 'Projects saved — run Refresh Actuals to re-split actuals' : 'Not saved: '+res.error);
+}
+async function checkOdooProjects_(){
+  const pre = document.getElementById('odooProjectInfo'); pre.style.display='block'; pre.textContent='Checking Odoo…';
+  try{
+    const r = await wCall('odooAnalyticInfo');
+    const names = projectNames_().map(n=>n.toLowerCase().replace(/[^a-z0-9]/g,''));
+    const hit = x => { const k = String(x.name||'').toLowerCase().replace(/[^a-z0-9]/g,''); return names.some(n=>n && k.includes(n)); };
+    const L = [];
+    L.push('Odoo version: '+r.version);
+    L.push('Analytic line fields: '+(r.analyticLineFields||[]).join(' | '));
+    L.push('Plans: '+(Array.isArray(r.plans) ? r.plans.map(p=>p.id+':'+p.name).join(', ') : r.plans));
+    L.push('Tags: '+(Array.isArray(r.tags) ? r.tags.filter(hit).map(t=>t.name).join(', ')||'(none match)' : r.tags));
+    L.push('Analytic accounts matching your projects: '+(Array.isArray(r.accounts) ? (r.accounts.filter(hit).map(a=>a.name+' [plan '+(a.plan_id?a.plan_id[1]:'-')+']').join(', ')||'(none match)') : r.accounts));
+    pre.textContent = L.join('\n\n');
+  }catch(e){ pre.textContent = 'Error: '+e.message; }
+}
+
 function onBuilderDeptChange(){ builderExpand = { all:false, rows:{} }; renderBuilderDeptView(); checkBuilderExistingNextYearBudget(); loadBuilderInitiatives(document.getElementById('builderDept').value); }
 function onBuilderYearChange(){ loadYear(Number(document.getElementById('builderYear').value)).then(()=>{ populateSelect('builderDept', getDisplayDepts()); renderBuilderDeptView(); checkBuilderExistingNextYearBudget(); loadBuilderInitiatives(document.getElementById('builderDept').value); }); }
 
@@ -2528,6 +2617,7 @@ function renderBuilderDeptView(){
 
   const html = buildCompareTableHtml_(dept, b, a, builderExpand, 'toggleBuilderAllAccounts', 'toggleBuilderRevenue', 'toggleBuilderAccountMonths');
   document.getElementById('builderCompareTable').innerHTML = html || `<tr><td>${emptyState('No data')}</td></tr>`;
+  renderProjectSummary_(dept, 'builderProjectSummary', b, a);
   document.getElementById('bNextYearSuggestionWrap').style.display='none';
   document.getElementById('bItemLevelWrap').style.display='none';
   loadDraft_('b');
@@ -2725,6 +2815,7 @@ let editingContext = null;
 function openLineModal(){
   document.getElementById('lineDept').value = document.getElementById('builderDept').value;
   document.getElementById('lineGL').value=''; document.getElementById('lineAnnualTotal').value='';
+  fillProjectSelect_('lineProject', document.getElementById('builderDept').value);
   document.querySelectorAll('.lineMonthInput').forEach(i=>i.value='');
   document.getElementById('lineModalBg').classList.add('open');
 }
@@ -2736,7 +2827,8 @@ function fillEqual(){
 }
 async function saveLine(){
   const dept = document.getElementById('lineDept').value;
-  const gl = document.getElementById('lineGL').value.trim();
+  let gl = document.getElementById('lineGL').value.trim();
+  gl = withProject_(gl, 'lineProject');
   const cat = document.getElementById('lineCategory').value;
   if(!gl){ toast('Enter an account name'); return; }
   const rows = [];
