@@ -808,7 +808,8 @@ function exportTableToExcel(id){
   t.querySelectorAll('tr').forEach(tr=>{
     const row = [];
     tr.querySelectorAll('th,td').forEach(c=>{
-      const inp = c.querySelector('input,select');
+      if(c.style.display==='none' || c.dataset.hidden==='1') return;
+      const inp = c.tagName==='TD' ? c.querySelector('input,select') : null;
       let v = inp ? inp.value : c.innerText;
       v = String(v).replace(/[▸▾✎]/g,'').replace(/\s+/g,' ').trim();
       const n = v.replace(/,/g,'');
@@ -2038,14 +2039,20 @@ function renderIncomeStatementTableInto_(elId, data, fallbackYear){
     const fcCell = (r.leaf && elId==='incomeTable')
       ? `<td class="num mono" style="${indent?'font-size:12.5px;':''}cursor:pointer; text-decoration:underline dotted; ${r.overridden?'color:#B8860B; font-weight:800;':''}" title="Click to set a manual forecast" onclick="editForecast('${r.key}','${String(r.label).replace(/'/g,"\\'")}',${r.forecastYear})">${r.overridden?'✎ ':''}${fmt(r.forecastYear)}</td>`
       : `<td class="num mono"${indent?' style="font-size:12.5px;"':''}>${fmt(r.forecastYear)}</td>`;
-    return `<tr style="${style}${indent?' background:var(--paper);':''}"><td style="${pad}">${r.label}</td>
+    const drillable = r.leaf && ISKEY_CODES[r.key];
+    const dk = elId+'|'+r.key, dopen = !!incomeDrillOpen[dk];
+    const labelCell = drillable
+      ? `<td style="${pad} cursor:pointer;" title="Click to see this line by department and edit the budget" onclick="toggleIncomeDrill_('${elId}','${r.key}',${fallbackYear})">${dopen?'▾':'▸'} ${r.label}</td>`
+      : `<td style="${pad}">${r.label}</td>`;
+    return `<tr style="${style}${indent?' background:var(--paper);':''}">${labelCell}
       <td class="num mono"${indent?' style="font-size:12.5px;"':''}>${fmt(r.actualPrior)}</td>
       <td class="num mono"${indent?' style="font-size:12.5px;"':''}>${fmt(r.actualYear)}</td>
       <td class="num mono"${indent?' style="font-size:12.5px;"':''}>${fmt(r.budgetYear)}</td>
-      ${fcCell}</tr>`;
+      ${fcCell}</tr>` + (drillable && dopen ? incomeDrillRows_(r.key, fallbackYear, indent) : '');
   }
 
-  let html = `<tr>${header.map((h,i)=>`<th${i>0?' class="num"':''}>${h}</th>`).join('')}</tr>`;
+  const hid = incomeColHidden[elId] || {};
+  let html = `<tr>${header.map((h,i)=> i===0 ? `<th>${h}</th>` : `<th class="num" data-hidden="${hid[i]?1:0}" style="${hid[i]?'opacity:.45;':''}"><label style="display:block; font-weight:500; font-size:11px; cursor:pointer; margin-bottom:2px;"><input type="checkbox" ${hid[i]?'':'checked'} onchange="toggleIncomeCol_('${elId}',${i})" title="Show / hide this column"></label>${h}</th>`).join('')}</tr>`;
   data.rows.forEach(r=>{
     if(INCOME_GROUP_MEMBERS.has(r.label)) return; // rendered inline under its group header instead
     if(INCOME_GROUPS[r.label]){
@@ -2068,9 +2075,91 @@ function renderIncomeStatementTableInto_(elId, data, fallbackYear){
     }
   });
   wrap.innerHTML = html;
+  applyIncomeColHide_(elId);
   return true;
 }
 
+
+// ---------- Income statement: drill into departments, edit budget, hide columns ----------
+const ISKEY_CODES = (()=>{
+  const C = IS_CATS, m = {};
+  const add = (k, codes, sign)=>{ m[k] = { codes:codes.map(String), sign }; };
+  add('b2c',C.B2C,1); add('b2b',C.B2B,1); add('b2g',C.B2G,1);
+  add('projectsCogs',C.PROJECTS_COGS,-1); add('revenueShare',C.REVENUE_SHARE,-1); add('hosting',C.HOSTING,-1); add('content',C.CONTENT,-1); add('amortisation',C.AMORT,-1);
+  add('salaries',C.SALARIES,-1); add('marketing',C.MARKETING,-1); add('professional',C.PROFESSIONAL,-1); add('gosi',C.GOSI,-1); add('dues',C.DUES,-1); add('taxes',C.TAXES,-1);
+  add('rent',C.RENT,-1); add('internet',C.INTERNET,-1); add('bankFees',C.BANK,-1); add('zStore',C.ZSTORE,-1); add('govExp',C.GOV,-1); add('paymentFees',C.PAYFEES,-1);
+  add('accreditation',C.ACCRED,-1); add('others',C.OTHERS,-1);
+  add('addBackDA',C.AMORT,1); add('deprAmort',C.FULLDA,-1); add('otherIncome',C.OTHERINC,1); add('adminLoan',C.ADMINLOAN,-1); add('interestExp',C.INTEREST,-1); add('incomeTax',C.INCTAX,-1);
+  return m;
+})();
+let incomeDrillOpen = {}, INCOME_DRILL = {}, incomeColHidden = {};
+async function ensureDrill_(year){
+  if(INCOME_DRILL[year]) return INCOME_DRILL[year];
+  const [bud, act, prior] = await Promise.all([ wCall('getBudget',{year}), wCall('getActuals',{year}), wCall('getActuals',{year:year-1}) ]);
+  return INCOME_DRILL[year] = { bud: bud.filter(r=>r.status==='approved' || r.status===undefined), act, prior };
+}
+function rerenderIncomeTables_(){
+  if(lastIncomeData) renderIncomeStatementTableInto_('incomeTable', lastIncomeData, STATE.year);
+  if(lastIncomeNextData && document.getElementById('incomeNextYearWrap').style.display!=='none') renderIncomeStatementTableInto_('incomeNextYearTable', lastIncomeNextData, STATE.year+1);
+}
+async function toggleIncomeDrill_(elId, key, year){
+  const k = elId+'|'+key;
+  incomeDrillOpen[k] = !incomeDrillOpen[k];
+  if(incomeDrillOpen[k]){ try{ await ensureDrill_(year); }catch(e){ toast('Could not load departments: '+e.message); incomeDrillOpen[k]=false; } }
+  rerenderIncomeTables_();
+}
+function incomeDrillRows_(key, year, indent){
+  const cfg = ISKEY_CODES[key], d = INCOME_DRILL[year];
+  if(!cfg || !d) return '';
+  const aT = actualsThrough_(year), bT = budgetThrough_(year);
+  const codeOf = gl => String(gl).split('|')[0];
+  const map = {};
+  const slot = (dept, gl, name)=> map[dept+'\u0001'+gl] || (map[dept+'\u0001'+gl] = { dept, gl, name:name||'', p:0, a:0, b:0 });
+  d.prior.forEach(r=>{ if(cfg.codes.includes(codeOf(r.gl))) slot(r.dept, r.gl, r.account_name).p += Number(r.amount)||0; });
+  d.act.forEach(r=>{ if(cfg.codes.includes(codeOf(r.gl)) && Number(r.month)<=aT) slot(r.dept, r.gl, r.account_name).a += Number(r.amount)||0; });
+  d.bud.forEach(r=>{ if(cfg.codes.includes(codeOf(r.gl)) && Number(r.month)<=bT){ const s = slot(r.dept, r.gl, r.account_name); s.b += Number(r.amount)||0; s.hasBud = true; } });
+  const items = Object.values(map).sort((x,y)=> x.dept.localeCompare(y.dept) || String(x.gl).localeCompare(String(y.gl)));
+  if(!items.length) return `<tr style="background:var(--paper);"><td colspan="5" style="padding-left:${(indent||0)+28}px; font-size:12px; color:var(--muted);">No department lines for this row.</td></tr>`;
+  const s = cfg.sign, esc = x=>String(x).replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+  return items.map(it=>{
+    const label = glLabel_(it.gl, it.name);
+    const editable = it.hasBud !== undefined || true;
+    return `<tr class="isDrill" style="background:#FBFAFF; font-size:12.5px;"><td style="padding-left:${(indent||0)+28}px;"><span style="font-weight:700;">${it.dept}</span> <span style="color:var(--muted);">— ${label}</span></td>
+      <td class="num mono">${fmt(s*it.p)}</td><td class="num mono">${fmt(s*it.a)}</td>
+      <td class="num"><input type="number" step="any" class="mono" value="${Math.round(s*it.b*100)/100}" style="width:120px; text-align:left; padding:3px 6px; font-size:12px;" title="Edit this department's budget (${year})" onchange="incomeEditBudget_(${year},'${esc(it.dept)}','${esc(it.gl)}','${esc(it.name)}',${s},this.value)"></td><td class="num mono" style="color:var(--muted);">${fmt(s*it.b)}</td></tr>`;
+  }).join('');
+}
+async function incomeEditBudget_(year, dept, gl, name, sign, val){
+  const bT = budgetThrough_(year);
+  const target = (Number(val)||0) * sign;
+  const cur = (INCOME_DRILL[year] ? INCOME_DRILL[year].bud : []).filter(r=>r.dept===dept && r.gl===gl && Number(r.month)<=bT);
+  const byM = Array(12).fill(0); cur.forEach(r=>{ byM[Number(r.month)-1] += Number(r.amount)||0; });
+  const sum = byM.reduce((s,v)=>s+v,0);
+  const out = Array(12).fill(null);
+  if(Math.abs(sum) > 0.005){ for(let i=0;i<bT;i++) out[i] = Math.round(byM[i]*target/sum*100)/100; }
+  else { for(let i=0;i<bT;i++) out[i] = Math.round(target/bT*100)/100; }
+  const rows = []; out.forEach((v,i)=>{ if(v!==null) rows.push({ gl, account_name:name, month:i+1, amount:v }); });
+  try{
+    await wCall('saveBudget', { year, dept, rows });
+    toast('Updated '+dept+' budget '+year+' for '+glLabel_(gl,name));
+    INCOME_DRILL = {};
+    if(Number(year) === Number(STATE.year)) await loadYear(year);
+    await renderIncomeStatement();
+  }catch(e){ toast('Not saved: '+e.message); }
+}
+function toggleIncomeCol_(elId, i){
+  const h = incomeColHidden[elId] = incomeColHidden[elId] || {};
+  h[i] = !h[i];
+  rerenderIncomeTables_();
+}
+function applyIncomeColHide_(elId){
+  const hid = incomeColHidden[elId]; if(!hid) return;
+  document.querySelectorAll('#'+elId+' tr').forEach(tr=>{
+    const tds = tr.querySelectorAll(':scope > td');
+    if(tds.length < 5) return;
+    Object.keys(hid).forEach(i=>{ if(hid[i] && tds[i]) tds[i].style.display = 'none'; });
+  });
+}
 
 async function editForecast(key, label, current){
   const v = prompt('Manual forecast for "'+label+'" ('+STATE.year+'), SAR — sign as shown in the table (costs are negative).\nLeave empty to go back to the automatic forecast.', String(current));
@@ -2107,6 +2196,7 @@ function renderIncomeControls_(){
     <div style="font-size:12px; color:var(--muted);">Forecast = actual for the months you choose + budget for the rest. Click any Forecast number to override it.</div></div>`;
 }
 async function renderIncomeStatement(){
+  INCOME_DRILL = {};
   renderIncomeControls_();
   const wrap = document.getElementById('incomeTable');
   wrap.innerHTML = `<tr><td>${emptyState('Loading…')}</td></tr>`;
@@ -2132,6 +2222,12 @@ async function renderIncomeStatement(){
       renderIncomeStatementTableInto_('incomeNextYearTable', nextData, nextYear);
     }
   }catch(e){ /* next year just isn't ready yet — stays hidden */ }
+  // re-open any department drill-downs that were open before a refresh
+  try{
+    const years = new Set(Object.keys(incomeDrillOpen).filter(k=>incomeDrillOpen[k]).map(k=> k.startsWith('incomeNextYearTable') ? STATE.year+1 : STATE.year));
+    for(const y of years) await ensureDrill_(y);
+    if(years.size) rerenderIncomeTables_();
+  }catch(e){ console.error(e); }
   populateIncomeCompareYearSelects();
 }
 
@@ -2664,6 +2760,8 @@ function planDeptTotals_(dept){
 }
 function planRender_(){
   const N = PLAN.year, Y = N-1;
+  PLAN.open = PLAN.open || {};
+  document.querySelectorAll('#planBody details').forEach(d=>{ PLAN.open[d.dataset.di] = d.open; });
   const body = document.getElementById('planBody');
   let html = '';
   PLAN.depts.forEach((d,di)=>{
@@ -2673,7 +2771,12 @@ function planRender_(){
       <span style="min-width:180px;">${d}</span>
       <span style="font-weight:600; font-size:12.5px; color:var(--muted);">Expenses — budget ${Y}: ${fmt(t.exp.b)} · actual ${Y}: ${fmt(t.exp.a)} · actual ${Y-1}: ${fmt(t.exp.p)} · <span style="color:var(--ink);">plan ${N}: <b id="plDT_${di}_exp">${fmt(t.exp.n)}</b></span></span>
       ${t.rev.b||t.rev.a||t.rev.p||t.rev.n ? `<span style="font-weight:600; font-size:12.5px; color:var(--muted);">Revenue plan ${N}: <b id="plDT_${di}_rev">${fmt(t.rev.n)}</b></span>` : ''}
-    </summary><div style="overflow-x:auto; margin-top:12px;"><table style="min-width:980px;">
+    </summary>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px;">
+      <input id="plAdd_${di}" list="plGlList" placeholder="Add an account to ${d.replace(/"/g,'&quot;')} — e.g. 625000 Dues and Subscriptions" style="min-width:340px;">
+      <button class="btn ghost" onclick="planAddAccount_(${di})">+ Add account</button>
+    </div>
+    <div style="overflow-x:auto; margin-top:12px;"><table style="min-width:980px;">
       <tr><th>Account</th><th class="num">Budget ${Y}</th><th class="num">Actual ${Y}</th><th class="num">Actual ${Y-1}</th><th class="num">Plan ${N} — annual</th><th class="num">or monthly ×12</th></tr>`;
     let lastRev = null;
     rows.forEach((r,ri)=>{
@@ -2688,8 +2791,23 @@ function planRender_(){
     });
     html += `</table></div></details>`;
   });
+  const known = [...new Set([...STATE.budget.map(r=>r.GLAccount), ...STATE.actual.map(r=>r.GLAccount)])].filter(g=>!projOf_(g)).sort();
+  html += `<datalist id="plGlList">${known.map(g=>`<option value="${g.replace(/"/g,'&quot;')}">`).join('')}</datalist>`;
   body.innerHTML = html || '<div class="card">No departments found.</div>';
   planUpdateGrand_();
+}
+function planAddAccount_(di){
+  const el = document.getElementById('plAdd_'+di); const gl = (el.value||'').trim();
+  if(!gl){ toast('Type the account (code and name)'); return; }
+  if(!/^\d{3,}/.test(gl)){ toast('Start with the account code, e.g. 625000 Dues and Subscriptions'); return; }
+  const dept = PLAN.depts[di];
+  if(PLAN.rows[dept].some(r=>r.gl===gl)){ toast('That account is already in this department'); return; }
+  PLAN.rows[dept].push({ gl, isRev:isRevenueGL(gl), bY:0, aY:0, pY:0, bm:Array(12).fill(0), shape:Array(12).fill(1/12), m:Array(12).fill(0) });
+  PLAN.rows[dept].sort((x,y)=> (x.isRev===y.isRev) ? x.gl.localeCompare(y.gl) : (x.isRev ? -1 : 1));
+  PLAN.open = PLAN.open || {}; PLAN.open[di] = true;
+  planRender_();
+  const ri = PLAN.rows[dept].findIndex(r=>r.gl===gl);
+  const inp = document.getElementById(`plA_${di}_${ri}`); if(inp){ inp.scrollIntoView({block:'center'}); inp.focus(); }
 }
 function planToggleRow_(di,ri){ const el = document.getElementById(`plX_${di}_${ri}`); el.style.display = el.style.display==='none' ? 'table-row' : 'none'; }
 function planToggleAll_(){
