@@ -2050,7 +2050,7 @@ function renderIncomeStatementTableInto_(elId, data, fallbackYear){
       <td class="num mono"${indent?' style="font-size:12.5px;"':''}>${fmt(r.actualPrior)}</td>
       <td class="num mono"${indent?' style="font-size:12.5px;"':''}>${fmt(r.actualYear)}</td>
       <td class="num mono"${indent?' style="font-size:12.5px;"':''}>${fmt(r.budgetYear)}</td>
-      ${fcCell}</tr>` + (drillable && dopen ? incomeDrillRows_(r.key, fallbackYear, indent) : '');
+      ${fcCell}</tr>` + (drillable && dopen ? incomeDrillRows_(r.key, fallbackYear, indent, elId) : '');
   }
 
   const hid = incomeColHidden[elId] || {};
@@ -2115,7 +2115,15 @@ async function toggleIncomeDrill_(elId, key, year){
 }
 let incomeShowZero = false;
 function toggleIncomeZero_(){ incomeShowZero = !incomeShowZero; rerenderIncomeTables_(); }
-function incomeDrillRows_(key, year, indent){
+let incomeAcctClosed = {};
+function toggleIncomeAcct_(elId, key, gl){ const k = elId+'|'+key+'|'+gl; incomeAcctClosed[k] = !incomeAcctClosed[k]; rerenderIncomeTables_(); }
+function toggleIncomeAcctAll_(elId, key, year, close){
+  const d = INCOME_DRILL[year], cfg = ISKEY_CODES[key]; if(!d||!cfg) return;
+  const gls = new Set(); [d.bud, d.act, d.prior].forEach(arr=>arr.forEach(r=>{ if(cfg.codes.includes(String(r.gl).split('|')[0])) gls.add(r.gl); }));
+  gls.forEach(gl=>{ incomeAcctClosed[elId+'|'+key+'|'+gl] = close; });
+  rerenderIncomeTables_();
+}
+function incomeDrillRows_(key, year, indent, elId){
   const cfg = ISKEY_CODES[key], d = INCOME_DRILL[year];
   if(!cfg || !d) return '';
   const aT = actualsThrough_(year), bT = budgetThrough_(year);
@@ -2137,21 +2145,23 @@ function incomeDrillRows_(key, year, indent){
   const pad = (indent||0);
   if(!list.length) return `<tr style="background:var(--paper);"><td colspan="5" style="padding-left:${pad+28}px; font-size:12px; color:var(--muted);">No non-zero lines for this row.</td></tr>`;
   const esc = x=>String(x).replace(/\\/g,'\\\\').replace(/'/g,"\\'");
-  let out = '';
+  let out = `<tr class="isDrill" style="background:var(--paper); font-size:12px;"><td colspan="5" style="padding-left:${pad+24}px;"><a href="#" style="color:var(--ink-soft); font-weight:700;" onclick="toggleIncomeAcctAll_('${elId}','${key}',${year},true); return false;">Collapse all accounts</a> &nbsp;·&nbsp; <a href="#" style="color:var(--ink-soft); font-weight:700;" onclick="toggleIncomeAcctAll_('${elId}','${key}',${year},false); return false;">Expand all accounts</a></td></tr>`;
   list.forEach(g=>{
-    out += `<tr class="isDrill" style="background:#F3F0FF; font-size:12.5px; font-weight:800;"><td style="padding-left:${pad+24}px;">${glLabel_(g.gl, g.name)}</td>
+    const closed = !!incomeAcctClosed[elId+'|'+key+'|'+g.gl];
+    out += `<tr class="isDrill" style="background:#F3F0FF; font-size:12.5px; font-weight:800; cursor:pointer;" title="Click to ${closed?'open':'close'} the departments" onclick="toggleIncomeAcct_('${elId}','${key}','${esc(g.gl)}')"><td style="padding-left:${pad+24}px;">${closed?'▸':'▾'} ${glLabel_(g.gl, g.name)}</td>
       <td class="num mono">${fmt(s*g.p)}</td><td class="num mono">${fmt(s*g.a)}</td><td class="num mono">${fmt(s*g.b)}</td><td class="num mono"></td></tr>`;
+    if(closed) return;
     g.depts.sort((x,y)=> Math.abs(y.b)-Math.abs(x.b) || Math.abs(y.a)-Math.abs(x.a)).forEach(it=>{
       out += `<tr class="isDrill" style="background:#FBFAFF; font-size:12.5px;"><td style="padding-left:${pad+48}px;"><span style="font-weight:700;">${it.dept}</span></td>
         <td class="num mono">${fmt(s*it.p)}</td><td class="num mono">${fmt(s*it.a)}</td>
-        <td class="num"><input type="number" step="any" class="mono" value="${Math.round(s*it.b*100)/100}" style="width:120px; text-align:left; padding:3px 6px; font-size:12px;" title="Edit this department's budget (${year})" onchange="incomeEditBudget_(${year},'${esc(it.dept)}','${esc(it.gl)}','${esc(it.name)}',${s},this.value)"></td><td class="num mono"></td></tr>`;
+        <td class="num"><input type="text" inputmode="decimal" class="mono" value="${Math.round(s*it.b).toLocaleString('en-US')}" style="width:120px; text-align:left; padding:3px 6px; font-size:12px;" title="Edit this department's budget (${year})" onchange="incomeEditBudget_(${year},'${esc(it.dept)}','${esc(it.gl)}','${esc(it.name)}',${s},this.value)"></td><td class="num mono"></td></tr>`;
     });
   });
   return out;
 }
 async function incomeEditBudget_(year, dept, gl, name, sign, val){
   const bT = budgetThrough_(year);
-  const target = (Number(val)||0) * sign;
+  const target = (parseNum_(val)||0) * sign;
   const cur = (INCOME_DRILL[year] ? INCOME_DRILL[year].bud : []).filter(r=>r.dept===dept && r.gl===gl && Number(r.month)<=bT);
   const byM = Array(12).fill(0); cur.forEach(r=>{ byM[Number(r.month)-1] += Number(r.amount)||0; });
   const sum = byM.reduce((s,v)=>s+v,0);
@@ -2732,6 +2742,8 @@ async function checkOdooProjects_(){
 }
 
 // ---------- Finance plans the whole next-year budget ----------
+function fmtIn_(v){ const n = Number(v); return (v===''||v==null||isNaN(n)||n===0) ? '' : Math.round(n).toLocaleString('en-US'); }
+function parseNum_(s){ const t = String(s==null?'':s).replace(/[,\s\u066C]/g,''); return t==='' ? NaN : Number(t); }
 let PLAN = { year:0, depts:[], rows:{}, loaded:false };
 const PLAN_DRAFT_DEPT = '__plan__';
 const r2_ = v => Math.round(v*100)/100;
@@ -2820,10 +2832,10 @@ function planRender_(){
       if(lastRev!==r.isRev){ html += `<tr style="background:var(--grape-soft); font-weight:800;"><td colspan="6">${r.isRev?'Revenue':'Expenses'}</td></tr>`; lastRev = r.isRev; }
       const tot = planTot_(r), uni = r.m.every(v=>v===r.m[0]);
       html += `<tr id="plR_${di}_${ri}" class="${tot ? '' : 'planZero'}" style="cursor:pointer;" onclick="planToggleRow_(${di},${ri})"><td>▸ ${r.gl}</td><td class="num mono">${fmt(r.bY)}</td><td class="num mono">${fmt(r.aY)}</td><td class="num mono">${fmt(r.pY)}</td>
-        <td class="num" onclick="event.stopPropagation()"><input type="number" step="any" class="mono" id="plA_${di}_${ri}" value="${tot||''}" style="width:130px; text-align:left;" onchange="planSetAnnual_(${di},${ri},this.value)"></td>
-        <td class="num" onclick="event.stopPropagation()"><input type="number" step="any" class="mono" id="plM_${di}_${ri}" value="${tot && uni ? r.m[0] : ''}" style="width:110px; text-align:left;" onchange="planSetMonthly_(${di},${ri},this.value)"></td></tr>
+        <td class="num" onclick="event.stopPropagation()"><input type="text" inputmode="decimal" class="mono" id="plA_${di}_${ri}" value="${fmtIn_(tot)}" style="width:130px; text-align:left;" onchange="planSetAnnual_(${di},${ri},this.value)"></td>
+        <td class="num" onclick="event.stopPropagation()"><input type="text" inputmode="decimal" class="mono" id="plM_${di}_${ri}" value="${tot && uni ? fmtIn_(r.m[0]) : ''}" style="width:110px; text-align:left;" onchange="planSetMonthly_(${di},${ri},this.value)"></td></tr>
         <tr id="plX_${di}_${ri}" class="${tot ? '' : 'planZero'}" style="display:none; background:var(--paper);"><td colspan="6"><div style="display:grid; grid-template-columns:repeat(12,minmax(70px,1fr)); gap:6px; padding:6px 4px;">
-        ${MONTHS.map((mn,k)=>`<div style="font-size:11px; color:var(--muted);">${mn} <span style="opacity:.7;">(${fmt(r.bm[k])})</span><input type="number" step="any" class="mono" id="plm_${di}_${ri}_${k}" value="${r.m[k]||''}" style="width:100%; padding:4px 6px; font-size:12px;" onchange="planSetMonth_(${di},${ri},${k},this.value)"></div>`).join('')}
+        ${MONTHS.map((mn,k)=>`<div style="font-size:11px; color:var(--muted);">${mn} <span style="opacity:.7;">(${fmt(r.bm[k])})</span><input type="text" inputmode="decimal" class="mono" id="plm_${di}_${ri}_${k}" value="${fmtIn_(r.m[k])}" style="width:100%; padding:4px 6px; font-size:12px;" onchange="planSetMonth_(${di},${ri},${k},this.value)"></div>`).join('')}
         </div></td></tr>`;
     });
     html += `</table></div></details>`;
@@ -2855,18 +2867,18 @@ function planToggleAll_(){
 function planRefreshRow_(di,ri){
   const r = PLAN.rows[PLAN.depts[di]][ri], tot = planTot_(r), uni = r.m.every(v=>v===r.m[0]);
   /* keep a row visible while it is being edited; it hides on the next toggle/render */
-  document.getElementById(`plA_${di}_${ri}`).value = tot ? r2_(tot) : '';
-  document.getElementById(`plM_${di}_${ri}`).value = tot && uni ? r.m[0] : '';
-  for(let k=0;k<12;k++){ const el = document.getElementById(`plm_${di}_${ri}_${k}`); if(el) el.value = r.m[k] || ''; }
+  document.getElementById(`plA_${di}_${ri}`).value = fmtIn_(tot);
+  document.getElementById(`plM_${di}_${ri}`).value = tot && uni ? fmtIn_(r.m[0]) : '';
+  for(let k=0;k<12;k++){ const el = document.getElementById(`plm_${di}_${ri}_${k}`); if(el) el.value = fmtIn_(r.m[k]); }
   const t = planDeptTotals_(PLAN.depts[di]);
   const e = document.getElementById(`plDT_${di}_exp`); if(e) e.textContent = fmt(t.exp.n);
   const v = document.getElementById(`plDT_${di}_rev`); if(v) v.textContent = fmt(t.rev.n);
   if(tot){ [`plR_${di}_${ri}`,`plX_${di}_${ri}`].forEach(id=>{ const el = document.getElementById(id); if(el) el.classList.remove('planZero'); }); }
   planUpdateGrand_();
 }
-function planSetAnnual_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = Number(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : planSpread_(r, n); planRefreshRow_(di,ri); }
-function planSetMonthly_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = Number(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : Array(12).fill(n); planRefreshRow_(di,ri); }
-function planSetMonth_(di,ri,k,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; r.m[k] = Number(v)||0; planRefreshRow_(di,ri); }
+function planSetAnnual_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = parseNum_(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : planSpread_(r, n); planRefreshRow_(di,ri); }
+function planSetMonthly_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = parseNum_(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : Array(12).fill(n); planRefreshRow_(di,ri); }
+function planSetMonth_(di,ri,k,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; r.m[k] = parseNum_(v)||0; planRefreshRow_(di,ri); }
 function planUpdateGrand_(){
   let rev=0, exp=0, pb=0, pa=0;
   PLAN.depts.forEach(d=>{ const t = planDeptTotals_(d); rev += t.rev.n; exp += t.exp.n; pb += t.exp.b; pa += t.exp.a; });
