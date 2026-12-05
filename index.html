@@ -454,6 +454,7 @@
       <div style="display:flex; gap:8px; margin-bottom:18px;">
         <button class="btn gold" id="bTabCurrentBtn" onclick="switchBuilderTab('current')">This Year</button>
         <button class="btn ghost" id="bTabNextBtn" onclick="switchBuilderTab('next')" style="display:none;">Next Year Budget</button>
+        <button class="btn ghost" id="bTabPlanBtn" onclick="switchBuilderTab('plan')">🏗 Build <span id="planYearLbl"></span> budget (all departments)</button>
       </div>
 
       <div id="builderTabCurrent">
@@ -516,6 +517,23 @@
             <div id="bSubmitStatusMsg" style="margin-top:10px; font-size:13px; display:none;"></div>
           </div>
         </div>
+      </div>
+
+      <div id="builderTabPlan" style="display:none;">
+        <div class="card" style="margin-bottom:16px;">
+          <p style="color:var(--muted); font-size:13px; line-height:1.8; margin:0 0 12px;">Build the whole company's next-year budget yourself. Under each department you see its accounts with this year's budget, this year's actual and last year's actual. In the plan column type either the <b>annual total</b> (spread by the account's own monthly pattern) or a <b>monthly amount</b> (×12). Click an account to edit single months.</p>
+          <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:end;">
+            <div><label>Fill empty rows with budget +%</label><input id="planPct" type="number" placeholder="e.g. 10" style="width:140px;"></div>
+            <button class="btn ghost" onclick="planFillFromBudget_()">Apply to empty rows</button>
+            <button class="btn ghost" onclick="planToggleAll_()">Expand / collapse departments</button>
+            <button class="btn ghost" onclick="planSaveDraft_()">💾 Save draft</button>
+            <button class="btn ghost" onclick="planExcel_()">⬇ Excel</button>
+            <button class="btn gold" onclick="planPublish_()">Publish budget &amp; build income statement</button>
+            <span id="planStatus" style="font-size:12.5px; color:var(--muted);"></span>
+          </div>
+          <div id="planGrand" style="margin-top:14px; font-weight:700;"></div>
+        </div>
+        <div id="planBody"></div>
       </div>
 
       <div id="builderTabNext" style="display:none;">
@@ -1903,6 +1921,7 @@ function populateSelect(id, arr, isYear){
 }
 
 async function loadYear(year){
+  if(STATE.year !== year) PLAN = { year:0, depts:[], rows:{}, loaded:false };
   STATE.year = year;
   const data = await apiGet('year='+year);
   STATE.budget = data.budget || [];
@@ -2596,6 +2615,154 @@ async function checkOdooProjects_(){
   }catch(e){ pre.textContent = 'Error: '+e.message; }
 }
 
+// ---------- Finance plans the whole next-year budget ----------
+let PLAN = { year:0, depts:[], rows:{}, loaded:false };
+const PLAN_DRAFT_DEPT = '__plan__';
+const r2_ = v => Math.round(v*100)/100;
+function planSpread_(row, annual){
+  const shape = row.shape, out = Array(12).fill(0);
+  let acc = 0;
+  for(let i=0;i<11;i++){ out[i] = r2_(annual*shape[i]); acc += out[i]; }
+  out[11] = r2_(annual-acc);
+  return out;
+}
+async function planOpen_(){
+  const Y = Number(STATE.year), N = Y+1;
+  if(PLAN.loaded && PLAN.year===N){ planRender_(); return; }
+  document.getElementById('planBody').innerHTML = '<div class="loader"><div class="spin"></div> Preparing departments…</div>';
+  const prev = await getPrevYearActuals_(Y);
+  const depts = getDisplayDepts().filter(d=>!/^finance$/i.test(d) || true);
+  const rows = {};
+  depts.forEach(d=>{
+    const b = STATE.budget.filter(r=>r.Dept===d), a = STATE.actual.filter(r=>r.Dept===d), p = prev.filter(r=>r.Dept===d);
+    const gls = [...new Set([...b.map(r=>r.GLAccount), ...a.map(r=>r.GLAccount), ...p.map(r=>r.GLAccount)])];
+    const sum = (arr,gl)=>arr.filter(r=>r.GLAccount===gl).reduce((s,r)=>s+Number(r.Amount||0),0);
+    rows[d] = gls.map(gl=>{
+      const bm = Array(12).fill(0); b.filter(r=>r.GLAccount===gl).forEach(r=>{ const m=Number(r.Month); if(m>=1&&m<=12) bm[m-1]+=Number(r.Amount||0); });
+      const bt = bm.reduce((s,v)=>s+v,0);
+      return { gl, isRev:isRevenueGL(gl), bY:bt, aY:sum(a,gl), pY:sum(p,gl), bm, shape: bt>0 ? bm.map(v=>v/bt) : Array(12).fill(1/12), m:Array(12).fill(0) };
+    }).sort((x,y)=> (x.isRev===y.isRev) ? x.gl.localeCompare(y.gl) : (x.isRev ? -1 : 1));
+  });
+  PLAN = { year:N, depts, rows, loaded:true };
+  // restore saved draft if any
+  try{
+    const d = await wCall('getDraft',{ year:N, dept:PLAN_DRAFT_DEPT });
+    if(d && d.data && d.data.rows){
+      Object.keys(d.data.rows).forEach(dep=>{
+        (PLAN.rows[dep]||[]).forEach(r=>{ const m = d.data.rows[dep][r.gl]; if(Array.isArray(m) && m.length===12) r.m = m.map(Number); });
+      });
+      document.getElementById('planStatus').textContent = 'Draft loaded (saved '+new Date(d.updated_at).toLocaleString()+')';
+    } else document.getElementById('planStatus').textContent = '';
+  }catch(e){ console.error(e); }
+  planRender_();
+}
+function planTot_(row){ return row.m.reduce((s,v)=>s+Number(v||0),0); }
+function planDeptTotals_(dept){
+  const t = { rev:{b:0,a:0,p:0,n:0}, exp:{b:0,a:0,p:0,n:0} };
+  PLAN.rows[dept].forEach(r=>{ const o = r.isRev ? t.rev : t.exp; o.b+=r.bY; o.a+=r.aY; o.p+=r.pY; o.n+=planTot_(r); });
+  return t;
+}
+function planRender_(){
+  const N = PLAN.year, Y = N-1;
+  const body = document.getElementById('planBody');
+  let html = '';
+  PLAN.depts.forEach((d,di)=>{
+    const rows = PLAN.rows[d]; if(!rows.length) return;
+    const t = planDeptTotals_(d);
+    html += `<details class="card" style="margin-bottom:14px;" ${PLAN.open && PLAN.open[di] ? 'open':''} data-di="${di}"><summary style="cursor:pointer; font-weight:800; display:flex; gap:18px; flex-wrap:wrap; align-items:center;">
+      <span style="min-width:180px;">${d}</span>
+      <span style="font-weight:600; font-size:12.5px; color:var(--muted);">Expenses — budget ${Y}: ${fmt(t.exp.b)} · actual ${Y}: ${fmt(t.exp.a)} · actual ${Y-1}: ${fmt(t.exp.p)} · <span style="color:var(--ink);">plan ${N}: <b id="plDT_${di}_exp">${fmt(t.exp.n)}</b></span></span>
+      ${t.rev.b||t.rev.a||t.rev.p||t.rev.n ? `<span style="font-weight:600; font-size:12.5px; color:var(--muted);">Revenue plan ${N}: <b id="plDT_${di}_rev">${fmt(t.rev.n)}</b></span>` : ''}
+    </summary><div style="overflow-x:auto; margin-top:12px;"><table style="min-width:980px;">
+      <tr><th>Account</th><th class="num">Budget ${Y}</th><th class="num">Actual ${Y}</th><th class="num">Actual ${Y-1}</th><th class="num">Plan ${N} — annual</th><th class="num">or monthly ×12</th></tr>`;
+    let lastRev = null;
+    rows.forEach((r,ri)=>{
+      if(lastRev!==r.isRev){ html += `<tr style="background:var(--grape-soft); font-weight:800;"><td colspan="6">${r.isRev?'Revenue':'Expenses'}</td></tr>`; lastRev = r.isRev; }
+      const tot = planTot_(r), uni = r.m.every(v=>v===r.m[0]);
+      html += `<tr style="cursor:pointer;" onclick="planToggleRow_(${di},${ri})"><td>▸ ${r.gl}</td><td class="num mono">${fmt(r.bY)}</td><td class="num mono">${fmt(r.aY)}</td><td class="num mono">${fmt(r.pY)}</td>
+        <td class="num" onclick="event.stopPropagation()"><input type="number" step="any" class="mono" id="plA_${di}_${ri}" value="${tot||''}" style="width:130px; text-align:left;" onchange="planSetAnnual_(${di},${ri},this.value)"></td>
+        <td class="num" onclick="event.stopPropagation()"><input type="number" step="any" class="mono" id="plM_${di}_${ri}" value="${tot && uni ? r.m[0] : ''}" style="width:110px; text-align:left;" onchange="planSetMonthly_(${di},${ri},this.value)"></td></tr>
+        <tr id="plX_${di}_${ri}" style="display:none; background:var(--paper);"><td colspan="6"><div style="display:grid; grid-template-columns:repeat(12,minmax(70px,1fr)); gap:6px; padding:6px 4px;">
+        ${MONTHS.map((mn,k)=>`<div style="font-size:11px; color:var(--muted);">${mn} <span style="opacity:.7;">(${fmt(r.bm[k])})</span><input type="number" step="any" class="mono" id="plm_${di}_${ri}_${k}" value="${r.m[k]||''}" style="width:100%; padding:4px 6px; font-size:12px;" onchange="planSetMonth_(${di},${ri},${k},this.value)"></div>`).join('')}
+        </div></td></tr>`;
+    });
+    html += `</table></div></details>`;
+  });
+  body.innerHTML = html || '<div class="card">No departments found.</div>';
+  planUpdateGrand_();
+}
+function planToggleRow_(di,ri){ const el = document.getElementById(`plX_${di}_${ri}`); el.style.display = el.style.display==='none' ? 'table-row' : 'none'; }
+function planToggleAll_(){
+  const ds = document.querySelectorAll('#planBody details'); const anyClosed = [...ds].some(d=>!d.open);
+  ds.forEach(d=>d.open = anyClosed);
+}
+function planRefreshRow_(di,ri){
+  const r = PLAN.rows[PLAN.depts[di]][ri], tot = planTot_(r), uni = r.m.every(v=>v===r.m[0]);
+  document.getElementById(`plA_${di}_${ri}`).value = tot ? r2_(tot) : '';
+  document.getElementById(`plM_${di}_${ri}`).value = tot && uni ? r.m[0] : '';
+  for(let k=0;k<12;k++){ const el = document.getElementById(`plm_${di}_${ri}_${k}`); if(el) el.value = r.m[k] || ''; }
+  const t = planDeptTotals_(PLAN.depts[di]);
+  const e = document.getElementById(`plDT_${di}_exp`); if(e) e.textContent = fmt(t.exp.n);
+  const v = document.getElementById(`plDT_${di}_rev`); if(v) v.textContent = fmt(t.rev.n);
+  planUpdateGrand_();
+}
+function planSetAnnual_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = Number(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : planSpread_(r, n); planRefreshRow_(di,ri); }
+function planSetMonthly_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = Number(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : Array(12).fill(n); planRefreshRow_(di,ri); }
+function planSetMonth_(di,ri,k,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; r.m[k] = Number(v)||0; planRefreshRow_(di,ri); }
+function planUpdateGrand_(){
+  let rev=0, exp=0, pb=0, pa=0;
+  PLAN.depts.forEach(d=>{ const t = planDeptTotals_(d); rev += t.rev.n; exp += t.exp.n; pb += t.exp.b; pa += t.exp.a; });
+  const el = document.getElementById('planGrand');
+  if(el) el.innerHTML = `Plan ${PLAN.year}: total expenses <b>${fmt(exp)}</b> · total revenue <b>${fmt(rev)}</b> · net <b style="color:${rev-exp>=0?'var(--good)':'var(--bad)'}">${fmt(rev-exp)}</b> <span style="color:var(--muted); font-weight:500;">(expenses budget ${PLAN.year-1}: ${fmt(pb)} · actual so far: ${fmt(pa)})</span>`;
+}
+function planFillFromBudget_(){
+  const pct = parseFloat(document.getElementById('planPct').value);
+  if(isNaN(pct)){ toast('Enter a % first'); return; }
+  let n = 0;
+  PLAN.depts.forEach(d=>PLAN.rows[d].forEach(r=>{ if(planTot_(r)===0 && r.bY>0){ r.m = planSpread_(r, r.bY*(1+pct/100)); n++; } }));
+  planRender_(); toast('Filled '+n+' empty rows with budget '+(pct>=0?'+':'')+pct+'%');
+}
+function planCollect_(){
+  const out = {};
+  PLAN.depts.forEach(d=>{ PLAN.rows[d].forEach(r=>{ if(planTot_(r)!==0){ (out[d] = out[d] || {})[r.gl] = r.m; } }); });
+  return out;
+}
+async function planSaveDraft_(){
+  try{
+    const r = await wCall('saveDraft',{ year:PLAN.year, dept:PLAN_DRAFT_DEPT, data:{ rows: planCollect_() } });
+    document.getElementById('planStatus').textContent = '✅ Draft saved '+new Date(r.updated_at).toLocaleString();
+    toast('Draft saved');
+  }catch(e){ toast('Draft not saved: '+e.message); }
+}
+function planExcel_(){
+  if(!window.XLSX){ toast('Excel export is not ready — check your connection'); return; }
+  const N = PLAN.year, Y = N-1;
+  const aoa = [['Department','Account','Budget '+Y,'Actual '+Y,'Actual '+(Y-1)].concat(MONTHS.map(m=>m+' '+N)).concat(['Plan '+N+' total'])];
+  PLAN.depts.forEach(d=>PLAN.rows[d].forEach(r=>aoa.push([d, r.gl, r.bY, r.aY, r.pY].concat(r.m).concat([planTot_(r)]))));
+  const ws = XLSX.utils.aoa_to_sheet(aoa); ws['!cols'] = [{wch:20},{wch:42}].concat(Array(15).fill({wch:13}));
+  Object.keys(ws).forEach(k=>{ if(k[0]!=='!' && typeof ws[k].v==='number') ws[k].z = '#,##0;[Red]-#,##0'; });
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, (N+' Plan').slice(0,31));
+  XLSX.writeFile(wb, N+' budget plan.xlsx');
+}
+async function planPublish_(){
+  const N = PLAN.year, data = planCollect_(), depts = Object.keys(data);
+  if(!depts.length){ toast('Nothing to publish — enter some plan numbers first'); return; }
+  if(!confirm('Publish the '+N+' budget for '+depts.length+' department(s)? Existing '+N+' lines for the same accounts are overwritten, and the budget is marked approved.')) return;
+  const st = document.getElementById('planStatus'); st.textContent = 'Publishing…';
+  try{
+    for(const d of depts){
+      const rows = [];
+      PLAN.rows[d].forEach(r=>{ if(planTot_(r)===0) return; const g = splitGl_(r.gl); r.m.forEach((v,i)=>rows.push({ gl:g.gl, account_name:g.name, month:i+1, amount:Number(v)||0 })); });
+      await wCall('saveBudget',{ year:N, dept:d, rows });
+      await wCall('setApproval',{ year:N, dept:d, status:'approved' });
+    }
+    await wCall('deleteDraft',{ year:N, dept:PLAN_DRAFT_DEPT }).catch(()=>{});
+    st.textContent = '✅ Published '+N+' budget — opening the income statement…';
+    toast('Published '+N+' budget');
+    setTimeout(()=>navTo('income'), 900);
+  }catch(e){ st.textContent = ''; toast('Publish failed: '+e.message); }
+}
+
 function onBuilderDeptChange(){ builderExpand = { all:false, rows:{} }; renderBuilderDeptView(); checkBuilderExistingNextYearBudget(); loadBuilderInitiatives(document.getElementById('builderDept').value); }
 function onBuilderYearChange(){ loadYear(Number(document.getElementById('builderYear').value)).then(()=>{ populateSelect('builderDept', getDisplayDepts()); renderBuilderDeptView(); checkBuilderExistingNextYearBudget(); loadBuilderInitiatives(document.getElementById('builderDept').value); }); }
 
@@ -2604,6 +2771,10 @@ function switchBuilderTab(tab){
   document.getElementById('builderTabNext').style.display = tab==='next' ? 'block' : 'none';
   document.getElementById('bTabCurrentBtn').className = 'btn ' + (tab==='current' ? 'gold' : 'ghost');
   document.getElementById('bTabNextBtn').className = 'btn ' + (tab==='next' ? 'gold' : 'ghost');
+  document.getElementById('builderTabPlan').style.display = tab==='plan' ? 'block' : 'none';
+  document.getElementById('bTabPlanBtn').className = 'btn ' + (tab==='plan' ? 'gold' : 'ghost');
+  document.getElementById('planYearLbl').textContent = (Number(STATE.year)+1);
+  if(tab==='plan') planOpen_();
 }
 
 function toggleBuilderAllAccounts(){ builderExpand.all = !builderExpand.all; renderBuilderDeptView(); }
