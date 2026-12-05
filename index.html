@@ -606,7 +606,7 @@
       <div class="page-head">
         <div>
           <div class="page-title">Department Detail</div>
-          <div class="page-sub">Monthly spend for every GL account in the department</div>
+          <div class="page-sub">Every GL account in the department — click an account to see its months, compared with the previous year</div>
         </div>
         <div style="display:flex; gap:10px;">
           <select class="year-select" id="detailYear"></select>
@@ -2893,29 +2893,75 @@ function renderVarianceTable(){
 }
 
 // ---------- Detail ----------
-function renderDetailTable(){
+let detailExpand = { all:false, rows:{} };
+let detailPrevCache = {};
+async function getPrevYearActuals_(year){
+  const py = Number(year)-1;
+  if(detailPrevCache[py]) return detailPrevCache[py];
+  try{
+    const d = await apiGet('year='+py);
+    detailPrevCache[py] = d.actual || [];
+  }catch(e){ detailPrevCache[py] = []; }
+  return detailPrevCache[py];
+}
+function toggleDetailRow(i){ detailExpand.rows[i] = !detailExpand.rows[i]; renderDetailTable(); }
+function toggleDetailAll(){
+  detailExpand.all = !detailExpand.all;
+  const n = (window.__detailGlCount||0);
+  detailExpand.rows = {}; if(detailExpand.all) for(let i=0;i<n;i++) detailExpand.rows[i] = true;
+  renderDetailTable();
+}
+async function renderDetailTable(){
   const dept = document.getElementById('detailDept').value;
+  const year = Number(document.getElementById('detailYear').value) || STATE.year;
   const search = (document.getElementById('detailSearch').value || '').toLowerCase();
-  const b = STATE.budget.filter(r=>r.Dept===dept), a = STATE.actual.filter(r=>r.Dept===dept);
-  let glSet = [...new Set([...b.map(r=>r.GLAccount), ...a.map(r=>r.GLAccount)])];
+  const pAll = await getPrevYearActuals_(year);
+  if(dept !== document.getElementById('detailDept').value) return; // user switched meanwhile
+  const b = STATE.budget.filter(r=>r.Dept===dept), a = STATE.actual.filter(r=>r.Dept===dept), p = pAll.filter(r=>r.Dept===dept);
+  const py = year-1;
+  let glSet = [...new Set([...b.map(r=>r.GLAccount), ...a.map(r=>r.GLAccount), ...p.map(r=>r.GLAccount)])];
   if(search) glSet = glSet.filter(gl=>gl.toLowerCase().includes(search));
-  let html = `<tr><th>Account</th><th class="num">Annual budget</th><th class="num">Actual to date</th><th class="num">Variance</th></tr>`;
-  glSet.forEach(gl=>{
-    const bt = b.filter(r=>r.GLAccount===gl).reduce((s,r)=>s+Number(r.Amount||0),0);
-    const at = a.filter(r=>r.GLAccount===gl).reduce((s,r)=>s+Number(r.Amount||0),0);
-    html += `<tr><td>${gl}</td><td class="num mono">${fmt(bt)}</td><td class="num mono">${fmt(at)}</td>
-      <td class="num mono" style="color:${bt-at<0?'var(--bad)':'var(--good)'}">${fmt(bt-at)}</td></tr>`;
-  });
-  document.getElementById('detailTable').innerHTML = html || `<tr><td>${emptyState('No data')}</td></tr>`;
+  const rev = glSet.filter(isRevenueGL).sort(), exp = glSet.filter(g=>!isRevenueGL(g)).sort();
+  const ordered = rev.concat(exp);
+  window.__detailGlCount = ordered.length;
+  const sum = (rows, gl, m) => rows.filter(r=>r.GLAccount===gl && (m==null || Number(r.Month)===m)).reduce((s,r)=>s+Number(r.Amount||0),0);
+  const col = (v)=>`<td class="num mono">${fmt(v)}</td>`;
+  const varCol = (x, isRev)=>`<td class="num mono" style="color:${(isRev ? x>=0 : x>=0)?'var(--good)':'var(--bad)'}">${fmt(x)}</td>`;
+  let html = `<tr><th>Account <button class="btn ghost" style="padding:2px 10px; font-size:11.5px; margin-left:8px;" onclick="toggleDetailAll()">${detailExpand.all?'Collapse all':'Expand all'}</button></th><th class="num">Annual budget ${year}</th><th class="num">Actual ${year} to date</th><th class="num">Variance</th><th class="num">Actual ${py} (full year)</th><th class="num">Change vs ${py}</th></tr>`;
+  const section = (list, label, isRev, offset)=>{
+    if(!list.length) return '';
+    let out = `<tr style="background:var(--grape-soft); font-weight:800;"><td colspan="6">${label}</td></tr>`;
+    const tot = {b:0,a:0,p:0};
+    list.forEach((gl,k)=>{
+      const i = offset+k, open = !!detailExpand.rows[i];
+      const bt = sum(b,gl), at = sum(a,gl), pt = sum(p,gl);
+      tot.b+=bt; tot.a+=at; tot.p+=pt;
+      const v = isRev ? at-bt : bt-at;
+      out += `<tr style="cursor:pointer;" onclick="toggleDetailRow(${i})"><td>${open?'▾':'▸'} ${gl}</td>${col(bt)}${col(at)}${varCol(v,isRev)}${col(pt)}${pt ? varCol(isRev ? at-pt : pt-at, isRev) : '<td class="num mono">—</td>'}</tr>`;
+      if(open){
+        out += `<tr style="background:var(--paper); font-size:12px; color:var(--muted);"><td style="padding-left:32px; font-weight:700;">Month</td><td class="num">Budget</td><td class="num">Actual</td><td class="num">Variance</td><td class="num">Actual ${py}</td><td class="num">Change</td></tr>`;
+        MONTHS.forEach((mn,mi)=>{
+          const m = mi+1, mb = sum(b,gl,m), ma = sum(a,gl,m), mp = sum(p,gl,m);
+          if(!mb && !ma && !mp) return;
+          const mv = isRev ? ma-mb : mb-ma;
+          out += `<tr style="background:var(--paper); font-size:12.5px;"><td style="padding-left:32px;">${mn}</td>${col(mb)}${col(ma)}${varCol(mv,isRev)}${col(mp)}${mp ? varCol(isRev ? ma-mp : mp-ma, isRev) : '<td class="num mono">—</td>'}</tr>`;
+        });
+      }
+    });
+    out += `<tr style="font-weight:800; border-top:2px solid var(--line);"><td>Total ${isRev?'revenue':'expenses'}</td>${col(tot.b)}${col(tot.a)}${varCol(isRev ? tot.a-tot.b : tot.b-tot.a, isRev)}${col(tot.p)}${tot.p ? varCol(isRev ? tot.a-tot.p : tot.p-tot.a, isRev) : '<td class="num mono">—</td>'}</tr>`;
+    return out;
+  };
+  html += section(rev, 'Revenue', true, 0) + section(exp, 'Expenses', false, rev.length);
+  document.getElementById('detailTable').innerHTML = ordered.length ? html : `<tr><td>${emptyState('No data')}</td></tr>`;
 }
 document.addEventListener('input', (e)=>{
   if(e.target.id==='detailSearch') renderDetailTable();
 });
 document.addEventListener('change', (e)=>{
-  if(e.target.id==='detailDept') renderDetailTable();
+  if(e.target.id==='detailDept'){ detailExpand = { all:false, rows:{} }; renderDetailTable(); }
   if(e.target.id==='varianceYear') loadYear(e.target.value).then(renderVarianceTable);
   if(e.target.id==='incomeYear') loadYear(e.target.value).then(renderIncomeStatement);
-  if(e.target.id==='detailYear') loadYear(e.target.value).then(renderDetailTable);
+  if(e.target.id==='detailYear'){ detailExpand = { all:false, rows:{} }; loadYear(e.target.value).then(renderDetailTable); }
 });
 </script>
 </body>
