@@ -434,7 +434,7 @@
           <select id="builderDept" style="max-width:220px;" onchange="onBuilderDeptChange()"></select>
           <select class="year-select" id="builderYear" onchange="onBuilderYearChange()"></select>
           <button class="btn ghost" onclick="addNewYear()">+ New year</button>
-          <button class="btn gold" onclick="openLineModal()">+ Add line item</button>
+          <button class="btn gold" id="builderAddLineBtn" onclick="openLineModal()">+ Add line item</button>
         </div>
       </div>
 
@@ -2052,7 +2052,10 @@ function renderIncomeStatementTableInto_(elId, data, fallbackYear){
   }
 
   const hid = incomeColHidden[elId] || {};
-  let html = `<tr>${header.map((h,i)=> i===0 ? `<th>${h}</th>` : `<th class="num" data-hidden="${hid[i]?1:0}" style="${hid[i]?'opacity:.45;':''}"><label style="display:block; font-weight:500; font-size:11px; cursor:pointer; margin-bottom:2px;"><input type="checkbox" ${hid[i]?'':'checked'} onchange="toggleIncomeCol_('${elId}',${i})" title="Show / hide this column"></label>${h}</th>`).join('')}</tr>`;
+  let bar = document.getElementById(elId+'ColBar');
+  if(!bar){ bar = document.createElement('div'); bar.id = elId+'ColBar'; bar.style.cssText = 'display:flex; gap:16px; flex-wrap:wrap; align-items:center; margin:0 0 12px; font-size:12.5px;'; wrap.parentNode.insertBefore(bar, wrap); }
+  bar.innerHTML = '<span style="color:var(--muted); font-weight:700;">Columns:</span>' + header.map((h,i)=> i===0 ? '' : `<label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" ${hid[i]?'':'checked'} onchange="toggleIncomeCol_('${elId}',${i})"> ${h}</label>`).join('');
+  let html = `<tr>${header.map((h,i)=> i===0 ? `<th>${h}</th>` : `<th class="num" data-col="${i}">${h}</th>`).join('')}</tr>`;
   data.rows.forEach(r=>{
     if(INCOME_GROUP_MEMBERS.has(r.label)) return; // rendered inline under its group header instead
     if(INCOME_GROUPS[r.label]){
@@ -2155,9 +2158,9 @@ function toggleIncomeCol_(elId, i){
 function applyIncomeColHide_(elId){
   const hid = incomeColHidden[elId]; if(!hid) return;
   document.querySelectorAll('#'+elId+' tr').forEach(tr=>{
-    const tds = tr.querySelectorAll(':scope > td');
-    if(tds.length < 5) return;
-    Object.keys(hid).forEach(i=>{ if(hid[i] && tds[i]) tds[i].style.display = 'none'; });
+    const cells = tr.querySelectorAll(':scope > th, :scope > td');
+    if(cells.length < 5) return;
+    Object.keys(hid).forEach(i=>{ if(hid[i] && cells[i]){ cells[i].style.display = 'none'; cells[i].dataset.hidden = '1'; } });
   });
 }
 
@@ -2430,7 +2433,7 @@ function loadBuilderInitiatives(dept){
 function refreshBuilderInitCard_(){
   const c = document.getElementById('builderInitCard'); if(!c) return;
   syncInitiativesToggle_();
-  c.style.display = 'block'; // Builder is a Finance page; the Worker enforces admin on save
+  c.style.display = (typeof BUILDER_TAB!=='undefined' && BUILDER_TAB==='plan') ? 'none' : 'block'; // Builder is a Finance page; the Worker enforces admin on save
   document.getElementById('builderInitText').value = (builderInitiatives||[]).join('\n');
   document.getElementById('builderInitCount').textContent = '(' + (builderInitiatives||[]).length + ')';
 }
@@ -2740,6 +2743,23 @@ async function planOpen_(){
     }).sort((x,y)=> (x.isRev===y.isRev) ? x.gl.localeCompare(y.gl) : (x.isRev ? -1 : 1));
   });
   PLAN = { year:N, depts, rows, loaded:true };
+  // load whatever is already published for next year (so it shows here, not only in the income statement)
+  try{
+    const pub = await wCall('getBudget',{ year:N });
+    const byKey = {};
+    pub.forEach(b=>{ const k = b.dept+'\u0001'+b.gl; (byKey[k] = byKey[k] || { dept:b.dept, gl:b.gl, name:b.account_name, m:Array(12).fill(0) }).m[Number(b.month)-1] += Number(b.amount)||0; });
+    Object.values(byKey).forEach(o=>{
+      if(!PLAN.rows[o.dept]){ PLAN.rows[o.dept] = []; PLAN.depts.push(o.dept); }
+      let row = PLAN.rows[o.dept].find(r=>splitGl_(r.gl).gl === o.gl);
+      if(!row){
+        const label = glLabel_(o.gl, o.name);
+        row = { gl:label, isRev:isRevenueGL(label), bY:0, aY:0, pY:0, bm:Array(12).fill(0), shape:Array(12).fill(1/12), m:Array(12).fill(0) };
+        PLAN.rows[o.dept].push(row);
+      }
+      row.m = o.m.map(v=>Math.round(v*100)/100);
+    });
+    PLAN.depts.forEach(d=>PLAN.rows[d].sort((x,y)=> (x.isRev===y.isRev) ? x.gl.localeCompare(y.gl) : (x.isRev ? -1 : 1)));
+  }catch(e){ console.error(e); }
   // restore saved draft if any
   try{
     const d = await wCall('getDraft',{ year:N, dept:PLAN_DRAFT_DEPT });
@@ -2884,7 +2904,13 @@ async function planPublish_(){
 function onBuilderDeptChange(){ builderExpand = { all:false, rows:{} }; renderBuilderDeptView(); checkBuilderExistingNextYearBudget(); loadBuilderInitiatives(document.getElementById('builderDept').value); }
 function onBuilderYearChange(){ loadYear(Number(document.getElementById('builderYear').value)).then(()=>{ populateSelect('builderDept', getDisplayDepts()); renderBuilderDeptView(); checkBuilderExistingNextYearBudget(); loadBuilderInitiatives(document.getElementById('builderDept').value); }); }
 
+let BUILDER_TAB = 'current';
 function switchBuilderTab(tab){
+  BUILDER_TAB = tab;
+  { const planOn = tab==='plan';
+    const sel = document.getElementById('builderDept'); if(sel) sel.style.display = planOn ? 'none' : '';
+    const add = document.getElementById('builderAddLineBtn'); if(add) add.style.display = planOn ? 'none' : '';
+    const ic = document.getElementById('builderInitCard'); if(ic && planOn) ic.style.display = 'none'; else if(ic) ic.style.display = 'block'; }
   document.getElementById('builderTabCurrent').style.display = tab==='current' ? 'block' : 'none';
   document.getElementById('builderTabNext').style.display = tab==='next' ? 'block' : 'none';
   document.getElementById('bTabCurrentBtn').className = 'btn ' + (tab==='current' ? 'gold' : 'ghost');
