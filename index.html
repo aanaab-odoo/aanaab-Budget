@@ -12,6 +12,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.4/chart.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 <style>
   :root{
@@ -2193,6 +2194,96 @@ function renderIncomeCombined_(){
   wrap.innerHTML = html;
 }
 
+async function exportBudgetExcel_(btn){
+  if(!window.ExcelJS){ toast('Excel export is not ready — check your connection'); return; }
+  if(!incomeMerged){ toast('Open the income statement first'); return; }
+  const t0 = btn ? btn.textContent : ''; if(btn){ btn.disabled = true; btn.textContent = '⏳ Preparing…'; }
+  try{
+    const Y = STATE.year, hasNext = incomeMerged.cols.some(c=>c.id==='budgetNext'), N = hasNext ? Y+1 : Y;
+    const d = await ensureDrill_(N);
+    const hid = incomeColHidden.incomeTable || {};
+    const cols = incomeMerged.cols.filter(c=>!hid[c.id]);
+    const NUM = '#,##0;[Red]-#,##0;"-"', PURPLE = 'FF471895', SOFT = 'FFECE7FF', LINE = 'FFE4DCF7';
+    const wb = new ExcelJS.Workbook(); wb.creator = 'Aanaab Budget Tool';
+    const head = (row, fill)=>{ row.eachCell(c=>{ c.font = { bold:true, color:{argb:'FFFFFFFF'} }; c.fill = { type:'pattern', pattern:'solid', fgColor:{argb:fill||PURPLE} }; c.alignment = { vertical:'middle', horizontal: c.col===1?'left':'right' }; }); row.height = 22; };
+    const thin = { style:'thin', color:{argb:LINE} }, topB = { style:'thin', color:{argb:PURPLE} };
+
+    // ---- Sheet 1: Income Statement (as currently shown)
+    const ws1 = wb.addWorksheet('Income Statement', { views:[{ state:'frozen', xSplit:1, ySplit:3 }] });
+    ws1.mergeCells(1,1,1,cols.length+1); ws1.getCell(1,1).value = 'Aanaab — Income Statement (SAR)'; ws1.getCell(1,1).font = { bold:true, size:14, color:{argb:PURPLE} };
+    ws1.addRow([]);
+    head(ws1.addRow(['Line'].concat(cols.map(c=>c.label))));
+    const byLabel = {}; incomeMerged.rows.forEach(r=>{ byLabel[r.label] = r; });
+    const put = (r, indent, isGroup)=>{
+      const row = ws1.addRow([ (indent?'      ':'')+r.label ].concat(cols.map(c=>Number(r[c.id])||0)));
+      row.eachCell((c,i)=>{ c.border = { bottom:thin }; if(i>1){ c.numFmt = NUM; } });
+      if(r.bold || isGroup){ row.font = { bold:true }; row.eachCell(c=>{ c.fill = { type:'pattern', pattern:'solid', fgColor:{argb:SOFT} }; c.border = { top:topB, bottom:thin }; }); }
+      else if(indent){ row.font = { color:{argb:'FF7A6F97'}, size:10 }; }
+    };
+    incomeMerged.rows.forEach(r=>{
+      if(INCOME_GROUP_MEMBERS.has(r.label)) return;
+      if(INCOME_GROUPS[r.label]){ put(r, 0, true); INCOME_GROUPS[r.label].forEach(ml=>{ const mm = byLabel[ml]; if(mm) put(mm, 1); }); }
+      else put(r, 0, false);
+    });
+    ws1.getColumn(1).width = 44; for(let i=2;i<=cols.length+1;i++) ws1.getColumn(i).width = 17;
+
+    // ---- aggregate budget N by dept / account / month
+    const depts = {};
+    (d.bud||[]).forEach(r=>{
+      const dp = r.dept||'—', gl = String(r.gl), m = Number(r.month)||0; if(m<1||m>12) return;
+      const D = depts[dp] || (depts[dp] = {});
+      const A = D[gl] || (D[gl] = { gl, name:r.account_name||'', m:Array(12).fill(0), prior:0 });
+      A.m[m-1] += Number(r.amount)||0; if(!A.name) A.name = r.account_name||'';
+    });
+    (d.prior||[]).forEach(r=>{ const A = depts[r.dept||'—'] && depts[r.dept||'—'][String(r.gl)]; if(A) A.prior += Number(r.amount)||0; });
+    const tot = A => A.m.reduce((a,b)=>a+b,0);
+    const isRev = gl => isRevenueGL(gl);
+    const deptNames = Object.keys(depts).filter(dp=>Object.values(depts[dp]).some(A=>Math.abs(tot(A))>0.005));
+    const deptNet = dp => Object.values(depts[dp]).reduce((a,A)=>a+(isRev(A.gl)?1:-1)*tot(A),0);
+    deptNames.sort((a,b)=>Math.abs(deptNet(b))-Math.abs(deptNet(a)));
+
+    // ---- Sheet 2: Departments
+    const ws2 = wb.addWorksheet('Departments', { views:[{ state:'frozen', xSplit:1, ySplit:2 }] });
+    ws2.mergeCells(1,1,1,15); ws2.getCell(1,1).value = 'Budget '+N+' by department (SAR)'; ws2.getCell(1,1).font = { bold:true, size:14, color:{argb:PURPLE} };
+    head(ws2.addRow(['Account'].concat(MONTHS).concat(['Total '+N, 'Actual '+(N-1)])));
+    ws2.getColumn(1).width = 46; for(let i=2;i<=15;i++) ws2.getColumn(i).width = 12; ws2.getColumn(14).width = 15; ws2.getColumn(15).width = 15;
+    deptNames.forEach(dp=>{
+      ws2.addRow([]);
+      const hr = ws2.addRow([dp]); hr.font = { bold:true, color:{argb:PURPLE}, size:12 }; hr.eachCell(c=>{ c.fill = { type:'pattern', pattern:'solid', fgColor:{argb:SOFT} }; }); for(let i=1;i<=15;i++) hr.getCell(i).fill = { type:'pattern', pattern:'solid', fgColor:{argb:SOFT} };
+      const accts = Object.values(depts[dp]).filter(A=>Math.abs(tot(A))>0.005).sort((a,b)=> (isRev(b.gl)-isRev(a.gl)) || (Math.abs(tot(b))-Math.abs(tot(a))));
+      const sumM = Array(12).fill(0); let sumP = 0, rowsStart = ws2.rowCount+1;
+      accts.forEach(A=>{
+        const row = ws2.addRow([ glLabel_(A.gl, A.name) ].concat(A.m).concat([tot(A), A.prior]));
+        row.eachCell((c,i)=>{ c.border = { bottom:thin }; if(i>1) c.numFmt = NUM; }); row.getCell(14).font = { bold:true };
+        const sg = isRev(A.gl)?1:-1; A.m.forEach((v,i)=>sumM[i]+=sg*v); sumP += sg*A.prior;
+      });
+      const nr = ws2.addRow([dp+' — net (revenue − costs)'].concat(sumM).concat([sumM.reduce((a,b)=>a+b,0), sumP]));
+      nr.font = { bold:true }; nr.eachCell((c,i)=>{ c.border = { top:topB }; if(i>1) c.numFmt = NUM; });
+    });
+
+    // ---- Sheet 3: Summary (totals)
+    const ws3 = wb.addWorksheet('Summary', { views:[{ state:'frozen', xSplit:1, ySplit:2 }] });
+    ws3.mergeCells(1,1,1,5); ws3.getCell(1,1).value = 'Budget '+N+' — totals by department (SAR)'; ws3.getCell(1,1).font = { bold:true, size:14, color:{argb:PURPLE} };
+    head(ws3.addRow(['Department','Revenue','Costs','Net','% of total costs']));
+    let TR=0, TC=0; const rc = {};
+    deptNames.forEach(dp=>{ let r=0,c=0; Object.values(depts[dp]).forEach(A=>{ if(isRev(A.gl)) r+=tot(A); else c+=tot(A); }); rc[dp]={r,c}; TR+=r; TC+=c; });
+    const first = ws3.rowCount+1;
+    deptNames.forEach(dp=>{ const {r,c} = rc[dp]; const row = ws3.addRow([dp, r, c, r-c, TC? c/TC : 0]); row.eachCell((cl,i)=>{ cl.border = { bottom:thin }; if(i>1&&i<5) cl.numFmt = NUM; }); row.getCell(5).numFmt = '0.0%'; });
+    const tr = ws3.addRow(['Total company', TR, TC, TR-TC, 1]); tr.font = { bold:true }; tr.eachCell((cl,i)=>{ cl.fill = { type:'pattern', pattern:'solid', fgColor:{argb:SOFT} }; cl.border = { top:topB }; if(i>1&&i<5) cl.numFmt = NUM; }); tr.getCell(5).numFmt = '0.0%';
+    ws3.addRow([]);
+    head(ws3.addRow(['Company by month'].concat(['Revenue','Costs','Net'])));
+    for(let mi=0; mi<12; mi++){ let r=0,c=0; deptNames.forEach(dp=>Object.values(depts[dp]).forEach(A=>{ if(isRev(A.gl)) r+=A.m[mi]; else c+=A.m[mi]; }));
+      const row = ws3.addRow([MONTHS[mi]+' '+N, r, c, r-c]); row.eachCell((cl,i)=>{ cl.border = { bottom:thin }; if(i>1) cl.numFmt = NUM; }); }
+    ws3.getColumn(1).width = 30; for(let i=2;i<=5;i++) ws3.getColumn(i).width = 18;
+
+    const buf = await wb.xlsx.writeBuffer();
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    a.download = 'Aanaab Budget '+N+'.xlsx'; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    toast('Excel downloaded');
+  }catch(e){ console.error(e); toast('Export failed: '+e.message); }
+  finally{ if(btn){ btn.disabled = false; btn.textContent = t0; } }
+}
+
 async function editForecast(key, label, current){
   const v = prompt('Manual forecast for "'+label+'" ('+STATE.year+'), SAR — sign as shown in the table (costs are negative).\nLeave empty to go back to the automatic forecast.', String(current));
   if(v === null) return;
@@ -2225,6 +2316,7 @@ function renderIncomeControls_(){
     <label style="font-size:12px; color:var(--muted);">Budget through month<br><select onchange="setIncomeSetting('budget', this.value)">${opts(bT,false)}</select></label>
     <button class="btn ghost" onclick="syncIncomeYear(${y-1}, this)">🔄 Sync ${y-1} actuals</button>
     <button class="btn ghost" onclick="syncIncomeYear(${y}, this)">🔄 Sync ${y} actuals</button>
+    <button class="btn" onclick="exportBudgetExcel_(this)">⬇ Export budget to Excel</button>
     <div style="font-size:12px; color:var(--muted);">Forecast = actual for the months you choose + budget for the rest. Click any Forecast number to override it.</div></div>`;
 }
 async function renderIncomeStatement(){
