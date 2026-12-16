@@ -1008,8 +1008,8 @@ function isColumn_(by, f, ov){
   c.dues=ovr('dues',-sum(IS_CATS.DUES)); c.taxes=ovr('taxes',-sum(IS_CATS.TAXES)); c.rent=ovr('rent',-sum(IS_CATS.RENT)); c.internet=ovr('internet',-sum(IS_CATS.INTERNET));
   c.bankFees=ovr('bankFees',-sum(IS_CATS.BANK)); c.zStore=ovr('zStore',-sum(IS_CATS.ZSTORE)); c.govExp=ovr('govExp',-sum(IS_CATS.GOV)); c.paymentFees=ovr('paymentFees',-sum(IS_CATS.PAYFEES));
   c.accreditation=ovr('accreditation',-sum(IS_CATS.ACCRED)); c.others=ovr('others',-sum(IS_CATS.OTHERS));
-  c.otherOpex=c.salaries+c.marketing+c.professional+c.gosi+c.dues+c.taxes+c.rent+c.internet+c.bankFees+c.zStore+c.govExp+c.paymentFees+c.accreditation+c.others;
-  c.addBackDA=ovr('addBackDA',sum(IS_CATS.AMORT)); c.ebitda=c.grossProfit+c.otherOpex+c.addBackDA;
+  c.otherOpex=c.dues+c.taxes+c.rent+c.internet+c.bankFees+c.zStore+c.govExp+c.paymentFees+c.accreditation+c.others;
+  c.addBackDA=ovr('addBackDA',sum(IS_CATS.AMORT)); c.ebitda=c.grossProfit+c.salaries+c.marketing+c.professional+c.gosi+c.otherOpex+c.addBackDA;
   c.deprAmort=ovr('deprAmort',-sum(IS_CATS.FULLDA)); c.otherIncome=ovr('otherIncome',sum(IS_CATS.OTHERINC)); c.adminLoan=ovr('adminLoan',-sum(IS_CATS.ADMINLOAN));
   c.interestExp=ovr('interestExp',-sum(IS_CATS.INTEREST)); c.incomeTax=ovr('incomeTax',-sum(IS_CATS.INCTAX));
   c.netProfit=c.ebitda+c.deprAmort+c.otherIncome+c.adminLoan+c.interestExp+c.incomeTax;
