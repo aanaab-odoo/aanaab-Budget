@@ -231,6 +231,8 @@
   <div class="nav-item" data-page="builder"><span class="nav-icon">＋</span> Budget Builder</div>
   <div class="nav-item" data-page="variance"><span class="nav-icon">⇄</span> Variance Analysis</div>
   <div class="nav-item" data-page="income"><span class="nav-icon">Σ</span> Income Statement</div>
+  <div class="nav-item" data-page="cashcontrol"><span class="nav-icon">💸</span> Cash Control</div>
+  <div class="nav-item" data-page="projects"><span class="nav-icon">📁</span> Projects Cash</div>
   <div class="nav-item" data-page="detail"><span class="nav-icon">▤</span> Department Detail</div>
   <div class="nav-item" data-page="approvals"><span class="nav-icon">✅</span> Approve Budgets</div>
   <div class="nav-item" data-page="setup"><span class="nav-icon">⚙</span> Settings</div>
@@ -621,6 +623,29 @@
           <table id="incomeCompareTable"></table>
         </div>
       </div>
+    </div>
+
+    <!-- CASH CONTROL -->
+    <div id="page-cashcontrol" style="display:none;">
+      <div class="page-head">
+        <div><div class="page-title">Cash Control</div><div class="page-sub">Monthly cash-out by department and account — plan against actual</div></div>
+        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+          <select class="year-select" id="ccYear" onchange="renderCashControl_()"></select>
+          <select class="year-select" id="ccDept" onchange="ccSet_('dept',this.value)"></select>
+          <button class="btn ghost" onclick="renderCashControl_()">↻ Refresh</button>
+          <button class="btn gold" onclick="ccExcel_(this)">⬇ Export to Excel</button>
+        </div>
+      </div>
+      <div id="ccBody"></div>
+    </div>
+
+    <!-- PROJECTS CASH -->
+    <div id="page-projects" style="display:none;">
+      <div class="page-head">
+        <div><div class="page-title">Projects Cash</div><div class="page-sub">Each project's contract, cost budget by account and payment timing — taken out of the project revenue and cost pools</div></div>
+        <div style="display:flex; gap:10px;"><select class="year-select" id="pcYear" onchange="PROJ.editing=null; renderProjectsCash_()"></select></div>
+      </div>
+      <div id="pcBody"></div>
     </div>
 
     <!-- DETAIL -->
@@ -1992,7 +2017,7 @@ async function removeUserAdmin(email){
 
 function navTo(page){
   document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active', el.dataset.page===page));
-  ['dashboard','builder','variance','income','detail','approvals','setup'].forEach(p=>{
+  ['dashboard','builder','variance','income','cashcontrol','projects','detail','approvals','setup'].forEach(p=>{
     document.getElementById('page-'+p).style.display = (p===page)?'block':'none';
   });
   if(page==='builder'){ builderExpand = { all:false, rows:{} }; switchBuilderTab('current'); renderBuilderDeptView(); checkBuilderExistingNextYearBudget(); loadBuilderInitiatives(document.getElementById('builderDept').value); }
@@ -2000,6 +2025,8 @@ function navTo(page){
   if(page==='variance') renderVarianceTable();
   if(page==='income') renderIncomeStatement();
   if(page==='detail') renderDetailTable();
+  if(page==='cashcontrol') renderCashControl_();
+  if(page==='projects') renderProjectsCash_();
   if(page==='approvals') loadPendingApprovals();
   if(page==='setup'){
     document.getElementById('ghRepoInput').value = localStorage.getItem('budgetToolGhRepo') || 'aanaab-odoo/aanaab-Budget';
@@ -2279,7 +2306,7 @@ async function exportBudgetExcel_(btn){
 
     // ---- Sheet 4: Cash Out (separate from the budget; cash accounts only)
     await loadAccountRules_(); await loadCashManual_(N);
-    const items = []; deptNames.forEach(dp=>Object.values(depts[dp]).forEach(A=>{ const t = tot(A); if(Math.abs(t)>0.005 && !isRev(A.gl)) items.push({ dept:dp, gl:glLabel_(A.gl, A.name), m:cashMonths_(N, dp, A.gl, t, A.am) }); }));
+    const items = []; deptNames.forEach(dp=>Object.values(depts[dp]).forEach(A=>{ const t = tot(A); if(Math.abs(t)>0.005 && !isRev(A.gl)) items.push({ dept:dp, gl:glLabel_(A.gl, A.name), m:cashMonths_(N, dp, glLabel_(A.gl, A.name), t, A.am) }); }));
     const cg = cashAgg_(items), sm = a=>a.reduce((x,y)=>x+y,0);
     const ws4 = wb.addWorksheet('Cash Out', { views:[{ state:'frozen', xSplit:1, ySplit:2 }] });
     ws4.mergeCells(1,1,1,14); ws4.getCell(1,1).value = 'Cash out '+N+' — cash accounts only (SAR)'; ws4.getCell(1,1).font = { bold:true, size:14, color:{argb:PURPLE} };
@@ -2965,6 +2992,285 @@ function planSpread_(row, annual){
   out[11] = r2_(annual-acc);
   return out;
 }
+
+// ================= Cash Control (plan vs actual, monthly) + Projects Cash =================
+let PROJ = { list:[], editing:null }, CC = null, ccMode = 'plan', ccOpen = {}, ccDept = '', ccShowZero = false, ccLoadedFor = 0;
+const sumA_ = a => a.reduce((x,y)=>x+(Number(y)||0),0);
+const ymOf_ = (y,m)=> y+'-'+String(m).padStart(2,'0');
+function ymRange_(a,b){ const out=[]; if(!a||!b||a>b) return out; let [y,m]=a.split('-').map(Number); const [ey,em]=b.split('-').map(Number); while(y<ey||(y===ey&&m<=em)){ out.push(ymOf_(y,m)); m++; if(m>12){ m=1; y++; } } return out; }
+function projMonthly_(p, year){
+  const d = p.data||{}, months = ymRange_(d.start, d.end), cin = Array(12).fill(0), cost = Array(12).fill(0);
+  const costs = (d.costs||[]).filter(c=>Number(c.amount)), T = costs.reduce((s,c)=>s+Number(c.amount||0),0), share = {};
+  if(d.costMonthly && Object.keys(d.costMonthly).length){ const tt = sumA_(Object.values(d.costMonthly))||1; Object.keys(d.costMonthly).forEach(k=>{ share[k] = Number(d.costMonthly[k]||0)/tt; }); }
+  else months.forEach(k=>{ share[k] = 1/months.length; });
+  Object.keys(share).forEach(k=>{ const [y,m] = k.split('-').map(Number); if(y===year) cost[m-1] += T*share[k]; });
+  (d.receipts||[]).forEach(r=>{ if(!r.ym) return; const [y,m] = r.ym.split('-').map(Number); if(y===year) cin[m-1] += Number(r.amount)||0; });
+  const accts = costs.map(c=>{ const m = Array(12).fill(0); Object.keys(share).forEach(k=>{ const [y,mm] = k.split('-').map(Number); if(y===year) m[mm-1] += Number(c.amount)*share[k]; }); return { gl:c.gl, m }; });
+  return { cin, cost, accts, total:T, contract:Number(d.contract)||0 };
+}
+const isProjDept_ = d => /project/i.test(String(d||''));
+async function cashBuildYear_(N){
+  await loadAccountRules_(); await loadCashManual_(N);
+  const [bud, act, prior] = await Promise.all([ wCall('getBudget',{year:N}), wCall('getActuals',{year:N}), wCall('getActuals',{year:N-1}) ]);
+  let projects = []; try{ PROJ.list = await wCall('listProjects'); projects = PROJ.list.filter(p=>p.status!=='cancelled' && Number(p.year)===N); }catch(e){ PROJ.list = []; }
+  const map = {}, slot = (dept,gl,name)=> map[dept+'\u0001'+gl] || (map[dept+'\u0001'+gl] = { dept, gl:String(gl), name:name||'', bm:Array(12).fill(0), act:Array(12).fill(0), am:Array(12).fill(0) });
+  const mi = r => Number(r.month)-1;
+  bud.filter(r=>r.status==='approved' || r.status===undefined).forEach(r=>{ const k = mi(r); if(k>=0&&k<12) slot(r.dept,r.gl,r.account_name).bm[k] += Number(r.amount)||0; });
+  act.forEach(r=>{ const k = mi(r); if(k>=0&&k<12){ const s = slot(r.dept,r.gl,r.account_name); s.act[k] += Number(r.amount)||0; if(!s.name) s.name = r.account_name||''; } });
+  prior.forEach(r=>{ const k = mi(r); if(k>=0&&k<12) slot(r.dept,r.gl,r.account_name).am[k] += Number(r.amount)||0; });
+  let lines = [], revPool = 0;
+  Object.values(map).forEach(s=>{
+    const annual = sumA_(s.bm), label = glLabel_(s.gl, s.name);
+    if(isRevenueGL(s.gl)){ if(isProjDept_(s.dept)) revPool += annual; return; }
+    if(Math.abs(annual)<0.005 && Math.abs(sumA_(s.act))<0.005 && !CASH_MANUAL[cashKey_(N, s.dept, label)]) return;
+    lines.push({ dept:s.dept, gl:s.gl, name:s.name, label, annual, plan: cashMonths_(N, s.dept, label, annual, s.am), act:s.act, cash: ruleOf_(label).cash, tag:'' });
+  });
+  const pcogs = new Set(IS_CATS.PROJECTS_COGS.map(String));
+  const pool = lines.filter(l=>isProjDept_(l.dept) && pcogs.has(String(glCode_(l.gl))));
+  const poolAnnual = sumA_(pool.map(l=>l.annual));
+  let collections = Array(12).fill(0), allocated = 0, rest = poolAnnual;
+  if(projects.length){
+    allocated = sumA_(projects.map(p=>projMonthly_(p,N).total)); rest = Math.max(0, poolAnnual-allocated);
+    const f = poolAnnual>0 ? rest/poolAnnual : 0, poolDept = pool.length ? pool[0].dept : 'Project';
+    pool.forEach(l=>{ l.plan = l.plan.map(v=>v*f); l.annual *= f; l.tag = 'unallocated'; });
+    projects.forEach(p=>{
+      const pm = projMonthly_(p,N), pr = p.data.analytic || p.name;
+      pm.cin.forEach((v,i)=>collections[i]+=v);
+      pm.accts.forEach(a=>{
+        const sp = splitGl_(a.gl), code = sp.gl+'|'+pr, label = glLabel_(code, sp.name);
+        const old = lines.findIndex(l=>l.dept===poolDept && l.gl===code);
+        const act0 = old>=0 ? lines[old].act : Array(12).fill(0); if(old>=0) lines.splice(old,1);
+        lines.push({ dept:poolDept, gl:code, name:sp.name, label, annual:sumA_(a.m), plan:a.m, act:act0, cash: ruleOf_(label).cash, tag:'project' });
+      });
+    });
+  }
+  return { N, lines, collections, aT: actualsThrough_(N), projects, revPool, poolAnnual, allocated, rest };
+}
+function ccYears_(){ const ys = (STATE.years||[]).map(Number); const mx = Math.max(Number(STATE.year)||0, ...ys)+1; return [...new Set(ys.concat([mx, Number(STATE.year)]))].sort((a,b)=>b-a); }
+async function renderCashControl_(){
+  const sel = document.getElementById('ccYear'); if(!sel.options.length){ const ys = ccYears_(); sel.innerHTML = ys.map(y=>`<option value="${y}">${y}</option>`).join(''); sel.value = String(Number(STATE.year)+1); }
+  const N = Number(sel.value), box = document.getElementById('ccBody');
+  box.innerHTML = '<div class="loader"><div class="spin"></div> Building the cash-out plan…</div>';
+  try{ CC = await cashBuildYear_(N); }catch(e){ box.innerHTML = emptyState('Could not build the cash plan: '+e.message); return; }
+  const ds = [...new Set(CC.lines.map(l=>l.dept))].sort(); const dsel = document.getElementById('ccDept');
+  dsel.innerHTML = '<option value="">All departments</option>'+ds.map(d=>`<option value="${d.replace(/"/g,'&quot;')}">${d}</option>`).join(''); dsel.value = ds.includes(ccDept) ? ccDept : (ccDept = '');
+  renderCashControlTable_();
+}
+function ccSet_(k,v){ if(k==='mode') ccMode = v; if(k==='dept') ccDept = v; if(k==='zero') ccShowZero = !!v; renderCashControlTable_(); }
+function ccToggle_(d){ ccOpen[d] = !ccOpen[d]; renderCashControlTable_(); }
+function ccExpandAll_(on){ const ds = [...new Set(CC.lines.map(l=>l.dept))]; ds.forEach(d=>ccOpen[d] = on); renderCashControlTable_(); }
+function ccGroup_(lines){
+  const by = {}; lines.forEach(l=>{ const g = by[l.dept] || (by[l.dept] = { dept:l.dept, plan:Array(12).fill(0), act:Array(12).fill(0), lines:[] }); l.plan.forEach((v,i)=>g.plan[i]+=v); l.act.forEach((v,i)=>g.act[i]+=v); g.lines.push(l); });
+  const gs = Object.values(by); gs.forEach(g=>g.lines.sort((a,b)=>Math.abs(sumA_(b.plan))-Math.abs(sumA_(a.plan)) || Math.abs(sumA_(b.act))-Math.abs(sumA_(a.act))));
+  return gs.sort((a,b)=>Math.abs(sumA_(b.plan))-Math.abs(sumA_(a.plan)));
+}
+function renderCashControlTable_(){
+  const box = document.getElementById('ccBody'); if(!CC) return;
+  const N = CC.N, aT = CC.aT, lines = CC.lines.filter(l=>!ccDept || l.dept===ccDept);
+  const cashL = lines.filter(l=>l.cash), nonL = lines.filter(l=>!l.cash);
+  const tot = (ls,key)=>{ const o = Array(12).fill(0); ls.forEach(l=>l[key].forEach((v,i)=>o[i]+=v)); return o; };
+  const P = tot(cashL,'plan'), A = tot(cashL,'act'), NC = tot(nonL,'plan');
+  const ytd = (arr)=>sumA_(arr.slice(0,aT));
+  const col = v => v<-0.5 ? 'color:var(--bad);' : (v>0.5 ? 'color:var(--good);' : '');
+  const cellsFor = (plan, act, mode)=>{
+    let c = '';
+    for(let k=0;k<12;k++){
+      if(mode==='plan') c += `<td class="num mono">${fmt(plan[k])}</td>`;
+      else if(mode==='actual') c += `<td class="num mono">${k<aT?fmt(act[k]):''}</td>`;
+      else { const v = plan[k]-act[k]; c += `<td class="num mono" style="${k<aT?col(v):''}">${k<aT?fmt(v):''}</td>`; }
+    }
+    const yp = ytd(plan), ya = ytd(act);
+    const y = mode==='plan' ? yp : (mode==='actual' ? ya : yp-ya);
+    c += `<td class="num mono" style="font-weight:800; ${mode==='var'?col(y):''}">${aT?fmt(y):''}</td><td class="num mono" style="font-weight:800;">${fmt(sumA_(plan))}</td>`;
+    return c;
+  };
+  const hdr = `<tr><th>${ccDept||'Company'}</th>${MONTHS.map((m,i)=>`<th class="num" style="${i<aT?'':'opacity:.55;'}">${m}</th>`).join('')}<th class="num">YTD</th><th class="num">Plan ${N}</th></tr>`;
+  const sumRow = (label, arr, style)=>`<tr style="${style||''}"><td>${label}</td>${arr.map(v=>`<td class="num mono">${fmt(v)}</td>`).join('')}<td class="num mono">${fmt(ytd(arr))}</td><td class="num mono">${fmt(sumA_(arr))}</td></tr>`;
+  const varArr = P.map((v,i)=>i<aT ? v-A[i] : 0);
+  const summary = `<div style="overflow-x:auto;"><table style="min-width:1250px;">${hdr}
+    ${sumRow('Cash-out plan', P, 'font-weight:800;')}
+    <tr style="font-weight:800;"><td>Actual (cash accounts, from Odoo)</td>${A.map((v,i)=>`<td class="num mono">${i<aT?fmt(v):''}</td>`).join('')}<td class="num mono">${aT?fmt(ytd(A)):''}</td><td></td></tr>
+    <tr style="font-weight:800;"><td>Variance (plan − actual; red = overspent)</td>${varArr.map((v,i)=>`<td class="num mono" style="${i<aT?col(v):''}">${i<aT?fmt(v):''}</td>`).join('')}<td class="num mono" style="${col(ytd(P)-ytd(A))}">${aT?fmt(ytd(P)-ytd(A)):''}</td><td></td></tr>
+    ${sumRow('Non-cash expenses (memo, excluded)', NC, 'color:var(--muted);')}
+    ${ccDept ? '' : sumRow('Project collections (memo, cash in)', CC.collections, 'color:var(--muted);')}
+  </table></div>`;
+  const groups = ccGroup_(cashL).filter(g=>ccShowZero || Math.abs(sumA_(g.plan))>0.5 || Math.abs(sumA_(g.act))>0.5);
+  let body = '';
+  groups.forEach(g=>{
+    const open = !!ccOpen[g.dept];
+    body += `<tr style="font-weight:800; background:var(--grape-soft); cursor:pointer;" onclick="ccToggle_('${g.dept.replace(/'/g,"\\'")}')"><td>${open?'▾':'▸'} ${g.dept}</td>${cellsFor(g.plan, g.act, ccMode)}</tr>`;
+    if(open) g.lines.filter(l=>ccShowZero || Math.abs(sumA_(l.plan))>0.5 || Math.abs(sumA_(l.act))>0.5).forEach(l=>{
+      body += `<tr><td style="padding-left:26px; font-size:12.5px; color:var(--muted);">${l.label}${l.tag==='unallocated'?' <i>— unallocated pool</i>':''}</td>${cellsFor(l.plan, l.act, ccMode)}</tr>`;
+    });
+  });
+  const mb = (m,l)=>`<label style="display:inline-flex; gap:5px; align-items:center; cursor:pointer;"><input type="radio" name="ccMode" ${ccMode===m?'checked':''} onchange="ccSet_('mode','${m}')"> ${l}</label>`;
+  box.innerHTML = `<div class="card" style="margin-bottom:14px;"><div style="font-weight:800; margin-bottom:10px;">Cash out — ${N} ${ccDept?'· '+ccDept:''} <span style="font-weight:600; font-size:12.5px; color:var(--muted);">actuals through ${aT?MONTHS[aT-1]:'— (none yet)'} · actuals are expenses booked in Odoo for cash accounts (not bank payments)</span></div>${summary}</div>
+  <div class="card"><div style="display:flex; gap:18px; flex-wrap:wrap; align-items:center; margin-bottom:12px; font-size:13px;">
+    <b>Show:</b> ${mb('plan','Plan')} ${mb('actual','Actual')} ${mb('var','Variance')}
+    <label style="display:inline-flex; gap:5px; align-items:center; cursor:pointer;"><input type="checkbox" ${ccShowZero?'checked':''} onchange="ccSet_('zero',this.checked)"> Show zero lines</label>
+    <button class="btn ghost" onclick="ccExpandAll_(true)">Expand all</button><button class="btn ghost" onclick="ccExpandAll_(false)">Collapse all</button></div>
+    <div style="overflow-x:auto;"><table style="min-width:1250px;">${hdr}${body || `<tr><td colspan="15">${emptyState('No cash lines for '+N+' — publish the budget first')}</td></tr>`}</table></div></div>`;
+}
+async function ccExcel_(btn){
+  if(!window.ExcelJS){ toast('Excel export is not ready — check your connection'); return; }
+  if(!CC){ toast('Open the screen first'); return; }
+  const t0 = btn ? btn.textContent : ''; if(btn){ btn.disabled = true; btn.textContent = '⏳ Preparing…'; }
+  try{
+    const N = CC.N, aT = CC.aT, lines = CC.lines.filter(l=>!ccDept || l.dept===ccDept), cashL = lines.filter(l=>l.cash), nonL = lines.filter(l=>!l.cash);
+    const NUM = '#,##0;[Red]-#,##0;"-"', PURPLE = 'FF471895', SOFT = 'FFECE7FF', LINE = 'FFE4DCF7';
+    const thin = { style:'thin', color:{argb:LINE} }, topB = { style:'thin', color:{argb:PURPLE} };
+    const wb = new ExcelJS.Workbook(); wb.creator = 'Aanaab Budget Tool';
+    const head = (row)=>{ row.eachCell(c=>{ c.font = { bold:true, color:{argb:'FFFFFFFF'} }; c.fill = { type:'pattern', pattern:'solid', fgColor:{argb:PURPLE} }; c.alignment = { vertical:'middle', horizontal: c.col===1?'left':'right' }; }); row.height = 22; };
+    const title = (ws, text, span)=>{ ws.mergeCells(1,1,1,span); ws.getCell(1,1).value = text; ws.getCell(1,1).font = { bold:true, size:14, color:{argb:PURPLE} }; };
+    const groups = ccGroup_(cashL).filter(g=>Math.abs(sumA_(g.plan))>0.5 || Math.abs(sumA_(g.act))>0.5);
+    const styleRow = (rw, kind)=>{ rw.eachCell((c,i)=>{ c.border = { bottom:thin }; if(i>1) c.numFmt = NUM; });
+      if(kind==='dept'){ rw.font = { bold:true }; rw.eachCell(c=>{ c.fill = { type:'pattern', pattern:'solid', fgColor:{argb:SOFT} }; c.border = { top:topB, bottom:thin }; }); }
+      if(kind==='total'){ rw.font = { bold:true }; rw.eachCell(c=>{ c.border = { top:topB }; }); }
+      if(kind==='memo') rw.font = { color:{argb:'FF7A6F97'}, italic:true }; };
+    // 1) Cash out by department, accounts under each
+    const w1 = wb.addWorksheet('Cash Out by Dept', { views:[{ state:'frozen', xSplit:1, ySplit:2 }] });
+    title(w1, 'Monthly cash-out plan '+N+(ccDept?' — '+ccDept:'')+' (SAR)', 14);
+    head(w1.addRow(['Department / account'].concat(MONTHS).concat(['Total '+N])));
+    groups.forEach(g=>{
+      styleRow(w1.addRow([g.dept].concat(g.plan).concat([sumA_(g.plan)])), 'dept');
+      g.lines.filter(l=>Math.abs(sumA_(l.plan))>0.5).forEach(l=>{ const r = w1.addRow(['     '+l.label+(l.tag==='unallocated'?' (unallocated pool)':'')].concat(l.plan).concat([sumA_(l.plan)])); styleRow(r,'line'); r.font = { size:10 }; });
+    });
+    const Pt = Array(12).fill(0); cashL.forEach(l=>l.plan.forEach((v,i)=>Pt[i]+=v));
+    const NCt = Array(12).fill(0); nonL.forEach(l=>l.plan.forEach((v,i)=>NCt[i]+=v));
+    w1.addRow([]); styleRow(w1.addRow(['Total cash out'].concat(Pt).concat([sumA_(Pt)])), 'total');
+    styleRow(w1.addRow(['Non-cash expenses (excluded)'].concat(NCt).concat([sumA_(NCt)])), 'memo');
+    if(!ccDept) styleRow(w1.addRow(['Project collections (cash in, memo)'].concat(CC.collections).concat([sumA_(CC.collections)])), 'memo');
+    w1.getColumn(1).width = 52; for(let i=2;i<=14;i++) w1.getColumn(i).width = 12; w1.getColumn(14).width = 15;
+    // 2) Plan vs actual
+    const w2 = wb.addWorksheet('Plan vs Actual', { views:[{ state:'frozen', xSplit:1, ySplit:3 }] });
+    title(w2, 'Cash out '+N+' — plan vs actual'+(ccDept?' — '+ccDept:'')+' (SAR). Variance = plan − actual; negative = overspent', 2+12*3+4);
+    const h1 = w2.addRow(['']); MONTHS.forEach((m,i)=>{ h1.getCell(2+i*3).value = m; w2.mergeCells(2,2+i*3,2,4+i*3); }); h1.getCell(38).value = 'Year to date'; w2.mergeCells(2,38,2,40); h1.getCell(41).value = 'Year';
+    const h2 = w2.addRow(['Department / account']); for(let i=0;i<12;i++){ h2.getCell(2+i*3).value = 'Plan'; h2.getCell(3+i*3).value = 'Actual'; h2.getCell(4+i*3).value = 'Var'; } ['Plan','Actual','Var','Plan'].forEach((t,j)=>{ h2.getCell(38+j).value = t; });
+    head(h1); head(h2); h1.eachCell(c=>{ c.alignment = { horizontal:'center' }; });
+    const pva = (label, plan, act, kind)=>{ const row = [label];
+      for(let k=0;k<12;k++){ row.push(plan[k]); row.push(k<aT?act[k]:null); row.push(k<aT?plan[k]-act[k]:null); }
+      const yp = sumA_(plan.slice(0,aT)), ya = sumA_(act.slice(0,aT)); row.push(aT?yp:null, aT?ya:null, aT?yp-ya:null, sumA_(plan));
+      const r = w2.addRow(row); styleRow(r, kind); return r; };
+    groups.forEach(g=>{ pva(g.dept, g.plan, g.act, 'dept'); g.lines.filter(l=>Math.abs(sumA_(l.plan))>0.5||Math.abs(sumA_(l.act))>0.5).forEach(l=>{ const r = pva('     '+l.label, l.plan, l.act, 'line'); r.font = { size:10 }; }); });
+    const At = Array(12).fill(0); cashL.forEach(l=>l.act.forEach((v,i)=>At[i]+=v)); w2.addRow([]); pva('Total cash out', Pt, At, 'total');
+    w2.getColumn(1).width = 52; for(let i=2;i<=41;i++) w2.getColumn(i).width = 11;
+    // 3) Summary
+    const w3 = wb.addWorksheet('Summary', { views:[{ state:'frozen', xSplit:1, ySplit:2 }] });
+    title(w3, 'Cash summary '+N+(ccDept?' — '+ccDept:'')+' (SAR)', 14);
+    head(w3.addRow(['Line'].concat(MONTHS).concat(['Total'])));
+    const cum = a=>{ let s = 0; return a.map(v=>s+=v); };
+    const Aa = At.map((v,i)=>i<aT?v:0), Vr = Pt.map((v,i)=>i<aT?v-At[i]:0);
+    styleRow(w3.addRow(['Cash-out plan'].concat(Pt).concat([sumA_(Pt)])), 'dept');
+    styleRow(w3.addRow(['Actual'].concat(At.map((v,i)=>i<aT?v:null)).concat([sumA_(Aa)])), 'line');
+    styleRow(w3.addRow(['Variance (plan − actual)'].concat(Vr.map((v,i)=>i<aT?v:null)).concat([sumA_(Vr)])), 'line');
+    styleRow(w3.addRow(['Cumulative plan'].concat(cum(Pt)).concat([''])), 'line');
+    styleRow(w3.addRow(['Cumulative actual'].concat(cum(Aa).map((v,i)=>i<aT?v:null)).concat([''])), 'line');
+    styleRow(w3.addRow(['Non-cash (memo)'].concat(NCt).concat([sumA_(NCt)])), 'memo');
+    if(!ccDept) styleRow(w3.addRow(['Project collections (memo, cash in)'].concat(CC.collections).concat([sumA_(CC.collections)])), 'memo');
+    w3.getColumn(1).width = 38; for(let i=2;i<=14;i++) w3.getColumn(i).width = 12;
+    const buf = await wb.xlsx.writeBuffer();
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    a.download = ('Aanaab Cash Out '+N+(ccDept?' '+ccDept:'')).replace(/[\\/:*?"<>|]/g,'')+'.xlsx'; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    toast('Excel downloaded');
+  }catch(e){ console.error(e); toast('Export failed: '+e.message); }
+  finally{ if(btn){ btn.disabled = false; btn.textContent = t0; } }
+}
+
+// ---------------- Projects Cash ----------------
+async function renderProjectsCash_(){
+  const sel = document.getElementById('pcYear'); if(!sel.options.length){ const ys = ccYears_(); sel.innerHTML = ys.map(y=>`<option value="${y}">${y}</option>`).join(''); sel.value = String(Number(STATE.year)+1); }
+  const N = Number(sel.value), box = document.getElementById('pcBody');
+  box.innerHTML = '<div class="loader"><div class="spin"></div> Loading projects…</div>';
+  try{ CC = await cashBuildYear_(N); }catch(e){ box.innerHTML = emptyState('Could not load: '+e.message); return; }
+  pcRender_();
+}
+function pcRender_(){
+  const box = document.getElementById('pcBody'); if(!CC) return;
+  const N = CC.N, prj = CC.projects, all = PROJ.list.filter(p=>Number(p.year)===N);
+  const pm = prj.map(p=>({ p, m:projMonthly_(p,N) }));
+  const contracts = sumA_(pm.map(x=>x.m.contract)), costs = sumA_(pm.map(x=>x.m.total));
+  const unalloc = Array(12).fill(0); CC.lines.filter(l=>l.tag==='unallocated').forEach(l=>l.plan.forEach((v,i)=>unalloc[i]+=v));
+  const cin = CC.collections, cost = Array(12).fill(0); pm.forEach(x=>x.m.cost.forEach((v,i)=>cost[i]+=v));
+  const net = cin.map((v,i)=>v-cost[i]-unalloc[i]); let c = 0; const cumNet = net.map(v=>c+=v);
+  const card = (t,v,s)=>`<div class="card" style="flex:1; min-width:210px;"><div style="font-size:12px; color:var(--muted);">${t}</div><div style="font-size:22px; font-weight:800;" class="mono">${fmt(v)}</div><div style="font-size:12px; color:var(--muted);">${s||''}</div></div>`;
+  const row = (label, arr, style)=>`<tr style="${style||''}"><td>${label}</td>${arr.map(v=>`<td class="num mono">${fmt(v)}</td>`).join('')}<td class="num mono" style="font-weight:800;">${fmt(sumA_(arr))}</td></tr>`;
+  const hdr = `<tr><th>&nbsp;</th>${MONTHS.map(m=>`<th class="num">${m}</th>`).join('')}<th class="num">Total ${N}</th></tr>`;
+  const list = all.map(p=>{ const m = projMonthly_(p,N), d = p.data||{}; return `<tr style="${p.status==='cancelled'?'opacity:.5;':''}"><td><b>${p.name}</b>${d.analytic?` <span style="color:var(--muted); font-size:12px;">‹${d.analytic}›</span>`:''}${p.status==='cancelled'?' <i>(cancelled)</i>':''}</td><td class="num mono">${fmt(m.contract)}</td><td class="num mono">${fmt(m.total)}</td><td class="num mono">${m.contract?Math.round((m.contract-m.total)/m.contract*100)+'%':''}</td><td>${d.start||''} → ${d.end||''}</td>
+    <td style="white-space:nowrap;"><button class="btn ghost" style="padding:3px 10px;" onclick="pcEdit_(${p.id})">Edit</button> <button class="btn ghost" style="padding:3px 10px;" onclick="pcDelete_(${p.id})">Delete</button></td></tr>`; }).join('');
+  box.innerHTML = `<div style="display:flex; gap:14px; flex-wrap:wrap; margin-bottom:14px;">
+    ${card('Project revenue budget (pool)', CC.revPool, 'Allocated to projects: '+fmt(contracts)+' · Unallocated: '+fmt(Math.max(0,CC.revPool-contracts)))}
+    ${card('Project cost budget (pool)', CC.poolAnnual, 'Allocated to projects: '+fmt(costs)+' · Unallocated: '+fmt(Math.max(0,CC.poolAnnual-costs)))}
+    ${card('Net project cash '+N, sumA_(net), 'Collections '+fmt(sumA_(cin))+' − costs '+fmt(sumA_(cost)+sumA_(unalloc)))}</div>
+  <div class="card" style="margin-bottom:14px;"><div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;"><div style="font-weight:800;">Projects of the ${N} budget</div><button class="btn gold" onclick="pcNew_()">+ Add project</button></div>
+    <table><tr><th>Project</th><th class="num">Contract value</th><th class="num">Cost budget</th><th class="num">Margin</th><th>Period</th><th></th></tr>${list || `<tr><td colspan="6">${emptyState('No projects yet — add one when it lands')}</td></tr>`}</table></div>
+  <div id="pcEditor"></div>
+  <div class="card"><div style="font-weight:800; margin-bottom:10px;">Monthly project cash — ${N}</div><div style="overflow-x:auto;"><table style="min-width:1100px;">${hdr}
+    ${row('Collections (cash in)', cin, 'font-weight:800;')}
+    ${pm.map(x=>row('&nbsp;&nbsp;&nbsp;'+x.p.name, x.m.cin, 'font-size:12.5px; color:var(--muted);')).join('')}
+    ${row('Project costs (cash out)', cost, 'font-weight:800; border-top:2px solid var(--line);')}
+    ${pm.map(x=>row('&nbsp;&nbsp;&nbsp;'+x.p.name, x.m.cost, 'font-size:12.5px; color:var(--muted);')).join('')}
+    ${row('Unallocated project costs (pool remainder, by account phasing)', unalloc, 'font-weight:800;')}
+    ${row('Net project cash', net, 'font-weight:800; border-top:2px solid var(--line); background:var(--grape-soft);')}
+    <tr style="color:var(--muted);"><td>Cumulative net</td>${cumNet.map(v=>`<td class="num mono">${fmt(v)}</td>`).join('')}<td></td></tr>
+  </table></div><div style="font-size:12px; color:var(--muted); margin-top:8px;">Project costs also appear in the Cash Control screen under the Project department, by account, in place of the allocated part of the project cost pool. Collections are cash in and are shown as a memo there.</div></div>`;
+  if(PROJ.editing) pcRenderEditor_();
+}
+function pcBlank_(N){ return { id:null, name:'', year:N, status:'active', data:{ analytic:'', contract:0, start:N+'-01', end:N+'-12', costs:[{ gl:'', amount:0 }], costMonthly:null, receipts:[] } }; }
+function pcNew_(){ PROJ.editing = pcBlank_(CC.N); pcRenderEditor_(); document.getElementById('pcEditor').scrollIntoView({block:'start'}); }
+function pcEdit_(id){ const p = PROJ.list.find(x=>x.id===id); if(!p) return; PROJ.editing = JSON.parse(JSON.stringify(p)); pcRenderEditor_(); document.getElementById('pcEditor').scrollIntoView({block:'start'}); }
+function pcCancel_(){ PROJ.editing = null; document.getElementById('pcEditor').innerHTML = ''; }
+function pcRenderEditor_(){
+  const e = PROJ.editing, el = document.getElementById('pcEditor'); if(!e){ el.innerHTML = ''; return; }
+  const d = e.data, months = ymRange_(d.start, d.end), T = sumA_(d.costs.map(c=>Number(c.amount)||0)), R = sumA_(d.receipts.map(r=>Number(r.amount)||0));
+  const known = [...new Set([...STATE.budget.map(r=>r.GLAccount), ...STATE.actual.map(r=>r.GLAccount)])].filter(g=>g && !projOf_(g) && !isRevenueGL(g)).sort();
+  const names = [...new Set([...STATE.budget.map(r=>projOf_(r.GLAccount)), ...STATE.actual.map(r=>projOf_(r.GLAccount))])].filter(Boolean).sort();
+  const inp = (style)=>`style="${style||''}"`;
+  const manual = !!(d.costMonthly && Object.keys(d.costMonthly).length);
+  el.innerHTML = `<div class="card" style="margin-bottom:14px; border:2px solid var(--grape);"><div style="font-weight:800; margin-bottom:12px;">${e.id?'Edit project':'New project'}</div>
+    <datalist id="pcGl">${known.map(g=>`<option value="${g.replace(/"/g,'&quot;')}">`).join('')}</datalist><datalist id="pcNames">${names.map(n=>`<option value="${n.replace(/"/g,'&quot;')}">`).join('')}</datalist>
+    <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px;">
+      <div><label>Project name</label><input type="text" value="${(e.name||'').replace(/"/g,'&quot;')}" onchange="PROJ.editing.name=this.value"></div>
+      <div><label>Odoo analytic account</label><input type="text" list="pcNames" value="${(d.analytic||'').replace(/"/g,'&quot;')}" placeholder="same name as in Odoo" onchange="PROJ.editing.data.analytic=this.value"></div>
+      <div><label>Budget year it counts against</label><input type="number" value="${e.year}" onchange="PROJ.editing.year=Number(this.value)"></div>
+      <div><label>Contract value</label><input type="text" inputmode="decimal" class="mono" value="${fmtIn_(d.contract)}" onchange="PROJ.editing.data.contract=parseNum_(this.value)||0; pcRenderEditor_()"></div>
+      <div><label>Start month</label><input type="month" value="${d.start||''}" onchange="PROJ.editing.data.start=this.value; pcRenderEditor_()"></div>
+      <div><label>End month</label><input type="month" value="${d.end||''}" onchange="PROJ.editing.data.end=this.value; pcRenderEditor_()"></div>
+      <div><label>Status</label><select onchange="PROJ.editing.status=this.value"><option value="active" ${e.status!=='cancelled'?'selected':''}>Active</option><option value="cancelled" ${e.status==='cancelled'?'selected':''}>Cancelled</option></select></div>
+    </div>
+    <div style="margin-top:16px; font-weight:700;">Cost budget by account <span style="font-weight:500; color:var(--muted);">— total ${fmt(T)} · margin ${d.contract?Math.round((d.contract-T)/d.contract*100)+'%':'—'}</span></div>
+    <table style="margin-top:6px;">${d.costs.map((c,i)=>`<tr><td><input type="text" list="pcGl" value="${(c.gl||'').replace(/"/g,'&quot;')}" placeholder="e.g. 551010 Projects COGS" style="min-width:320px;" onchange="PROJ.editing.data.costs[${i}].gl=this.value"></td><td><input type="text" inputmode="decimal" class="mono" value="${fmtIn_(c.amount)}" style="width:140px;" onchange="PROJ.editing.data.costs[${i}].amount=parseNum_(this.value)||0; pcRenderEditor_()"></td><td><button class="btn ghost" style="padding:2px 9px;" onclick="PROJ.editing.data.costs.splice(${i},1); pcRenderEditor_()">✕</button></td></tr>`).join('')}</table>
+    <button class="btn ghost" style="margin-top:6px;" onclick="PROJ.editing.data.costs.push({gl:'',amount:0}); pcRenderEditor_()">+ Add account</button>
+    <div style="margin-top:16px; font-weight:700;">When the costs are paid
+      <label style="font-weight:500; margin-left:14px;"><input type="radio" name="pcCm" ${manual?'':'checked'} onchange="PROJ.editing.data.costMonthly=null; pcRenderEditor_()"> Equal over the project months (${months.length})</label>
+      <label style="font-weight:500; margin-left:14px;"><input type="radio" name="pcCm" ${manual?'checked':''} onchange="pcCostManual_()"> Manual per month</label></div>
+    ${manual ? `<div style="display:grid; grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:6px; margin-top:8px;">${months.map(k=>`<div style="font-size:11px; color:var(--muted);">${k}<input type="text" inputmode="decimal" class="mono" value="${fmtIn_(d.costMonthly[k])}" style="width:100%; padding:4px 6px;" onchange="PROJ.editing.data.costMonthly['${k}']=parseNum_(this.value)||0; pcRenderEditor_()"></div>`).join('')}</div><div style="font-size:12px; color:var(--muted); margin-top:4px;">Only the proportions matter — they are applied to the cost budget total.</div>` : ''}
+    <div style="margin-top:16px; font-weight:700;">Collections from the client <span style="font-weight:500; color:var(--muted);">— entered ${fmt(R)} of ${fmt(d.contract)}${R!==Number(d.contract)&&d.contract?` <b style="color:var(--bad);">(difference ${fmt(d.contract-R)})</b>`:''}</span></div>
+    <table style="margin-top:6px;">${d.receipts.map((r,i)=>`<tr><td><input type="month" value="${r.ym||''}" onchange="PROJ.editing.data.receipts[${i}].ym=this.value"></td><td><input type="text" inputmode="decimal" class="mono" value="${fmtIn_(r.amount)}" style="width:140px;" onchange="PROJ.editing.data.receipts[${i}].amount=parseNum_(this.value)||0; pcRenderEditor_()"></td><td><button class="btn ghost" style="padding:2px 9px;" onclick="PROJ.editing.data.receipts.splice(${i},1); pcRenderEditor_()">✕</button></td></tr>`).join('')}</table>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;"><button class="btn ghost" onclick="PROJ.editing.data.receipts.push({ym:'${d.start||''}',amount:0}); pcRenderEditor_()">+ Add payment</button>
+      <button class="btn ghost" onclick="pcFillRcpt_('equal')">Fill equally over project months</button><button class="btn ghost" onclick="pcFillRcpt_('5050')">50% at start / 50% at end</button></div>
+    <div style="display:flex; gap:10px; margin-top:18px;"><button class="btn gold" onclick="pcSave_()">Save project</button><button class="btn ghost" onclick="pcCancel_()">Cancel</button></div></div>`;
+}
+function pcCostManual_(){ const d = PROJ.editing.data, ms = ymRange_(d.start, d.end); d.costMonthly = {}; ms.forEach(k=>d.costMonthly[k] = 1); pcRenderEditor_(); }
+function pcFillRcpt_(mode){
+  const d = PROJ.editing.data, ms = ymRange_(d.start, d.end), c = Number(d.contract)||0; if(!ms.length || !c){ toast('Set the contract value and the start/end months first'); return; }
+  if(mode==='5050') d.receipts = ms.length>1 ? [{ ym:ms[0], amount:c/2 }, { ym:ms[ms.length-1], amount:c/2 }] : [{ ym:ms[0], amount:c }];
+  else d.receipts = ms.map(k=>({ ym:k, amount:Math.round(c/ms.length*100)/100 }));
+  pcRenderEditor_();
+}
+async function pcSave_(){
+  const e = PROJ.editing; if(!e) return;
+  if(!String(e.name||'').trim()){ toast('Give the project a name'); return; }
+  if(!e.data.start || !e.data.end || e.data.start>e.data.end){ toast('Check the start and end months'); return; }
+  e.data.costs = e.data.costs.filter(c=>String(c.gl||'').trim() && Number(c.amount));
+  try{ await wCall('saveProject',{ id:e.id, name:e.name.trim(), year:e.year, status:e.status, data:e.data }); }catch(err){ toast('Not saved: '+err.message); return; }
+  PROJ.editing = null; toast('Project saved'); renderProjectsCash_();
+}
+async function pcDelete_(id){
+  const p = PROJ.list.find(x=>x.id===id); if(!p || !confirm('Delete project "'+p.name+'"? This cannot be undone.')) return;
+  try{ await wCall('deleteProject',{ id }); }catch(err){ toast('Not deleted: '+err.message); return; }
+  toast('Project deleted'); renderProjectsCash_();
+}
+
 async function planOpen_(){
   const Y = Number(STATE.year), N = Y+1;
   if(PLAN.loaded && PLAN.year===N){ planRender_(); return; }
