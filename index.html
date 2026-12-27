@@ -2233,10 +2233,10 @@ async function exportBudgetExcel_(btn){
     (d.bud||[]).forEach(r=>{
       const dp = r.dept||'—', gl = String(r.gl), m = Number(r.month)||0; if(m<1||m>12) return;
       const D = depts[dp] || (depts[dp] = {});
-      const A = D[gl] || (D[gl] = { gl, name:r.account_name||'', m:Array(12).fill(0), prior:0 });
+      const A = D[gl] || (D[gl] = { gl, name:r.account_name||'', m:Array(12).fill(0), am:Array(12).fill(0), prior:0 });
       A.m[m-1] += Number(r.amount)||0; if(!A.name) A.name = r.account_name||'';
     });
-    (d.prior||[]).forEach(r=>{ const A = depts[r.dept||'—'] && depts[r.dept||'—'][String(r.gl)]; if(A) A.prior += Number(r.amount)||0; });
+    (d.prior||[]).forEach(r=>{ const A = depts[r.dept||'—'] && depts[r.dept||'—'][String(r.gl)]; if(A){ A.prior += Number(r.amount)||0; const pm = Number(r.month); if(pm>=1&&pm<=12) A.am[pm-1] += Number(r.amount)||0; } });
     const tot = A => A.m.reduce((a,b)=>a+b,0);
     const isRev = gl => isRevenueGL(gl);
     const deptNames = Object.keys(depts).filter(dp=>Object.values(depts[dp]).some(A=>Math.abs(tot(A))>0.005));
@@ -2277,9 +2277,9 @@ async function exportBudgetExcel_(btn){
       const row = ws3.addRow([MONTHS[mi]+' '+N, r, c, r-c]); row.eachCell((cl,i)=>{ cl.border = { bottom:thin }; if(i>1) cl.numFmt = NUM; }); }
     ws3.getColumn(1).width = 30; for(let i=2;i<=5;i++) ws3.getColumn(i).width = 18;
 
-    // ---- Sheet 4: Cash Out (cash accounts only, by department and month)
-    await loadAccountRules_();
-    const items = []; deptNames.forEach(dp=>Object.values(depts[dp]).forEach(A=>{ items.push({ dept:dp, gl:glLabel_(A.gl, A.name), m:A.m }); }));
+    // ---- Sheet 4: Cash Out (separate from the budget; cash accounts only)
+    await loadAccountRules_(); await loadCashManual_(N);
+    const items = []; deptNames.forEach(dp=>Object.values(depts[dp]).forEach(A=>{ const t = tot(A); if(Math.abs(t)>0.005 && !isRev(A.gl)) items.push({ dept:dp, gl:glLabel_(A.gl, A.name), m:cashMonths_(N, dp, A.gl, t, A.am) }); }));
     const cg = cashAgg_(items), sm = a=>a.reduce((x,y)=>x+y,0);
     const ws4 = wb.addWorksheet('Cash Out', { views:[{ state:'frozen', xSplit:1, ySplit:2 }] });
     ws4.mergeCells(1,1,1,14); ws4.getCell(1,1).value = 'Cash out '+N+' — cash accounts only (SAR)'; ws4.getCell(1,1).font = { bold:true, size:14, color:{argb:PURPLE} };
@@ -2846,31 +2846,43 @@ function parseNum_(s){ const t = String(s==null?'':s).replace(/[,\s\u066C]/g,'')
 let PLAN = { year:0, depts:[], rows:{}, loaded:false };
 const PLAN_DRAFT_DEPT = '__plan__';
 const r2_ = v => Math.round(v*100)/100;
-let ACCOUNT_RULES = {};
+
+// ================= Cash-out plan: a separate layer on top of the budget (never changes budget numbers) =================
+let ACCOUNT_RULES = {}, CASH_MANUAL = {};
 const NONCASH_DEFAULT_ = new Set([].concat(IS_CATS.AMORT, IS_CATS.FULLDA).map(String));
 async function loadAccountRules_(){
   try{ const rs = await wCall('getAccountRules'); ACCOUNT_RULES = {}; rs.forEach(r=>{ ACCOUNT_RULES[String(r.gl_code)] = { phasing:r.phasing||'equal', cash:r.cash }; }); }catch(e){ console.error(e); }
+}
+async function loadCashManual_(year){
+  try{ const rs = await wCall('getCashManual',{ year }); CASH_MANUAL = {};
+    rs.forEach(r=>{ const k = year+'|'+r.dept+'\u0001'+r.gl; (CASH_MANUAL[k] = CASH_MANUAL[k] || Array(12).fill(0))[Number(r.month)-1] = Number(r.amount)||0; });
+  }catch(e){ console.error(e); }
 }
 function ruleOf_(gl){
   const code = String(glCode_(gl)), r = ACCOUNT_RULES[code] || {};
   return { code, phasing: r.phasing || 'equal', cash: (r.cash===undefined||r.cash===null) ? !NONCASH_DEFAULT_.has(code) : !!r.cash };
 }
-function phasingOptions_(cur){
-  const o = (v,l)=>`<option value="${v}"${cur===v?' selected':''}>${l}</option>`;
-  return o('equal','Equal ×12') + o('quarterly','Quarterly') + o('actual','Like actual '+(PLAN.year-1)) + o('manual','Manual')
-    + '<optgroup label="Whole amount in one month">' + MONTHS.map((m,i)=>o('m'+(i+1), m)).join('') + '</optgroup>';
-}
-function planSpreadRule_(row, annual){
-  const ph = ruleOf_(row.gl).phasing, out = Array(12).fill(0);
-  if(ph==='manual') return planSpread_(row, annual);
+function cashKey_(year, dept, gl){ return year+'|'+dept+'\u0001'+splitGl_(gl).gl; }
+const r2c_ = v => Math.round(v*100)/100;
+function cashSpread_(gl, annual, am){
+  const ph = ruleOf_(gl).phasing, out = Array(12).fill(0);
   const mm = /^m(\d{1,2})$/.exec(ph);
-  if(mm){ out[Number(mm[1])-1] = r2_(annual); return out; }
+  if(mm){ out[Number(mm[1])-1] = r2c_(annual); return out; }
   if(ph==='actual'){
-    const am = (row.am||[]).map(v=>Math.abs(Number(v)||0)), tot = am.reduce((a,b)=>a+b,0);
-    if(tot>0){ let acc = 0, last = 0; for(let i=0;i<12;i++){ out[i] = r2_(annual*am[i]/tot); acc += out[i]; if(am[i]>0) last = i; } out[last] = r2_(out[last] + annual - acc); return out; }
+    const a = (am||[]).map(v=>Math.abs(Number(v)||0)), tot = a.reduce((x,y)=>x+y,0);
+    if(tot>0){ let acc = 0, last = 0; for(let i=0;i<12;i++){ out[i] = r2c_(annual*a[i]/tot); acc += out[i]; if(a[i]>0) last = i; } out[last] = r2c_(out[last]+annual-acc); return out; }
   }
-  if(ph==='quarterly'){ const q = r2_(annual/4); [0,3,6].forEach(i=>out[i]=q); out[9] = r2_(annual-q*3); return out; }
-  let acc = 0; for(let i=0;i<11;i++){ out[i] = r2_(annual/12); acc += out[i]; } out[11] = r2_(annual-acc); return out;
+  if(ph==='quarterly'){ const q = r2c_(annual/4); [0,3,6].forEach(i=>out[i]=q); out[9] = r2c_(annual-q*3); return out; }
+  let acc = 0; for(let i=0;i<11;i++){ out[i] = r2c_(annual/12); acc += out[i]; } out[11] = r2c_(annual-acc); return out;
+}
+function cashMonths_(year, dept, gl, annual, am){
+  const man = CASH_MANUAL[cashKey_(year, dept, gl)];
+  return man ? man.slice() : cashSpread_(gl, annual, am);
+}
+function phasingOptions_(cur, year){
+  const o = (v,l)=>`<option value="${v}"${cur===v?' selected':''}>${l}</option>`;
+  return o('equal','Equal ×12') + o('quarterly','Quarterly') + o('actual','Like actual '+(year-1)) + o('manual','Manual (type months)')
+    + '<optgroup label="Whole amount in one month">' + MONTHS.map((m,i)=>o('m'+(i+1), m)).join('') + '</optgroup>';
 }
 // items: [{dept, gl, m:[12]}] -> cash-out aggregation (expenses only)
 function cashAgg_(items){
@@ -2887,17 +2899,52 @@ function cashAgg_(items){
   const cash = Array(12).fill(0); Object.values(byDept).forEach(m=>m.forEach((v,i)=>cash[i]+=v));
   return { byDept, byAcct, nonCash, totalExp, cash };
 }
-function planCashData_(){
-  const items = []; PLAN.depts.forEach(d=>PLAN.rows[d].forEach(r=>{ if(planTot_(r)!==0) items.push({ dept:d, gl:r.gl, m:r.m }); }));
-  return cashAgg_(items);
+function planCashLines_(){
+  const lines = []; const N = PLAN.year;
+  PLAN.depts.forEach((d,di)=>PLAN.rows[d].forEach((r,ri)=>{ const t = planTot_(r); if(t===0 || r.isRev) return;
+    lines.push({ dept:d, di, ri, gl:r.gl, annual:t, m:cashMonths_(N, d, r.gl, t, r.am), manual: !!CASH_MANUAL[cashKey_(N, d, r.gl)] }); }));
+  return lines;
+}
+function planCashData_(){ return cashAgg_(planCashLines_()); }
+async function cashSetRule_(gl, field, val){
+  const rl = ruleOf_(gl), next = { phasing: rl.phasing, cash: rl.cash }; next[field] = val;
+  ACCOUNT_RULES[rl.code] = { phasing: next.phasing, cash: next.cash ? 1 : 0 };
+  try{ await wCall('setAccountRule',{ gl_code: rl.code, phasing: next.phasing, cash: next.cash ? 1 : 0 }); }catch(e){ toast('Rule not saved: '+e.message); }
+  planCashRender_();
+}
+async function cashEditMonth_(dept, glEnc, k, v){
+  const gl = decodeURIComponent(glEnc), N = PLAN.year;
+  const line = planCashLines_().find(l=>l.dept===dept && l.gl===gl); if(!line) return;
+  const arr = line.m.slice(); arr[k] = parseNum_(v)||0;
+  CASH_MANUAL[cashKey_(N, dept, gl)] = arr;
+  try{ await wCall('saveCashManual',{ year:N, dept, gl:splitGl_(gl).gl, months:arr }); }catch(e){ toast('Not saved: '+e.message); }
+  planCashRender_();
+}
+async function cashResetLine_(dept, glEnc){
+  const gl = decodeURIComponent(glEnc), N = PLAN.year;
+  delete CASH_MANUAL[cashKey_(N, dept, gl)];
+  try{ await wCall('saveCashManual',{ year:N, dept, gl:splitGl_(gl).gl, months:null }); }catch(e){ toast('Not saved: '+e.message); }
+  planCashRender_();
 }
 function planCashRender_(){
   const el = document.getElementById('planCash'); if(!el || !PLAN.year) return;
-  const c = planCashData_(), N = PLAN.year, sum = a=>a.reduce((x,y)=>x+y,0);
+  const lines = planCashLines_(), c = cashAgg_(lines), N = PLAN.year, sum = a=>a.reduce((x,y)=>x+y,0);
   const row = (label, arr, style)=>`<tr style="${style||''}"><td>${label}</td>${arr.map(v=>`<td class="num mono">${fmt(v)}</td>`).join('')}<td class="num mono" style="font-weight:800;">${fmt(sum(arr))}</td></tr>`;
   const byTot = o=>Object.keys(o).sort((x,y)=>sum(o[y])-sum(o[x])).filter(k=>Math.abs(sum(o[k]))>0.005);
   const hdr = `<tr><th>&nbsp;</th>${MONTHS.map(m=>`<th class="num">${m}</th>`).join('')}<th class="num">Total ${N}</th></tr>`;
-  el.innerHTML = `<details class="card" style="margin-bottom:14px;" ${PLAN.cashOpen?'open':''} ontoggle="PLAN.cashOpen=this.open"><summary style="cursor:pointer; font-weight:800;">💸 Cash out by month — ${N} <span style="font-weight:600; font-size:12.5px; color:var(--muted);">cash accounts only: <b style="color:var(--ink);">${fmt(sum(c.cash))}</b> · non-cash (income statement only): ${fmt(sum(c.nonCash))}</span></summary>
+  const enc = x=>encodeURIComponent(x), esc = x=>String(x).replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;');
+  const sorted = lines.slice().sort((a,b)=>a.dept.localeCompare(b.dept) || b.annual-a.annual);
+  const linesHtml = sorted.map(l=>{
+    const rl = ruleOf_(l.gl), delta = sum(l.m)-l.annual;
+    return `<tr style="${rl.cash?'':'color:var(--muted);'}"><td style="white-space:nowrap;">${l.dept}</td><td style="white-space:nowrap;">${l.gl}</td><td class="num mono">${fmt(l.annual)}</td>
+      <td><select style="padding:3px 5px; font-size:12px;" onchange="cashSetRule_('${esc(l.gl)}','phasing',this.value)">${phasingOptions_(rl.phasing, N)}</select></td>
+      <td style="text-align:center;"><input type="checkbox" ${rl.cash?'checked':''} title="Untick = income statement only, not cash" onchange="cashSetRule_('${esc(l.gl)}','cash',this.checked)"></td>
+      ${l.m.map((v,k)=>`<td><input type="text" inputmode="decimal" class="mono" value="${fmtIn_(v)}" style="width:78px; padding:3px 5px; font-size:12px; text-align:right; ${l.manual?'background:var(--grape-soft);':''}" onchange="cashEditMonth_('${esc(l.dept)}','${enc(l.gl)}',${k},this.value)"></td>`).join('')}
+      <td class="num mono" style="font-weight:800;">${fmt(sum(l.m))}</td>
+      <td class="num mono" style="color:${Math.abs(delta)>0.5?'var(--bad)':'var(--muted)'};">${Math.abs(delta)>0.5?fmt(delta):''}</td>
+      <td>${l.manual?`<button class="btn ghost" style="padding:2px 8px; font-size:11px;" title="Back to the account's phasing" onclick="cashResetLine_('${esc(l.dept)}','${enc(l.gl)}')">↺</button>`:''}</td></tr>`;
+  }).join('');
+  el.innerHTML = `<details class="card" style="margin-bottom:14px;" ${PLAN.cashOpen?'open':''} ontoggle="PLAN.cashOpen=this.open"><summary style="cursor:pointer; font-weight:800;">💸 Cash-out plan — ${N} <span style="font-weight:600; font-size:12.5px; color:var(--muted);">cash accounts: <b style="color:var(--ink);">${fmt(sum(c.cash))}</b> · non-cash: ${fmt(sum(c.nonCash))} · <i>separate from the budget — nothing here changes budget numbers</i></span></summary>
     <div style="overflow-x:auto; margin-top:12px;"><table style="min-width:1100px;">${hdr}
       ${byTot(c.byDept).map(d=>row(d, c.byDept[d])).join('')}
       ${row('Total cash out', c.cash, 'font-weight:800; border-top:2px solid var(--line);')}
@@ -2905,6 +2952,10 @@ function planCashRender_(){
       ${row('Total expenses (income statement)', c.totalExp, 'color:var(--muted);')}
     </table></div>
     <details style="margin-top:10px;"><summary style="cursor:pointer; font-size:13px; font-weight:700;">By account</summary><div style="overflow-x:auto; margin-top:8px;"><table style="min-width:1100px;">${hdr}${byTot(c.byAcct).map(a=>row(a, c.byAcct[a])).join('')}</table></div></details>
+    <details style="margin-top:10px;" ${PLAN.cashLinesOpen?'open':''} ontoggle="PLAN.cashLinesOpen=this.open"><summary style="cursor:pointer; font-size:13px; font-weight:700;">Set timing per line (phasing, cash / non-cash, edit months)</summary>
+      <div style="font-size:12px; color:var(--muted); margin:8px 0;">Annual = the budget figure. Typing in a month cell makes that line manual (shaded; ↺ resets it). Δ shows when a manual line does not add up to the budget.</div>
+      <div style="overflow-x:auto;"><table style="min-width:1700px;"><tr><th>Department</th><th>Account</th><th class="num">Budget ${N}</th><th>Phasing (account)</th><th>Cash</th>${MONTHS.map(m=>`<th class="num">${m}</th>`).join('')}<th class="num">Total</th><th class="num">Δ</th><th></th></tr>${linesHtml}</table></div>
+    </details>
   </details>`;
 }
 function planSpread_(row, annual){
@@ -2918,7 +2969,7 @@ async function planOpen_(){
   const Y = Number(STATE.year), N = Y+1;
   if(PLAN.loaded && PLAN.year===N){ planRender_(); return; }
   document.getElementById('planBody').innerHTML = '<div class="loader"><div class="spin"></div> Preparing departments…</div>';
-  await loadAccountRules_();
+  await loadAccountRules_(); await loadCashManual_(N);
   const prev = await getPrevYearActuals_(Y);
   const depts = getDisplayDepts().filter(d=>!/^finance$/i.test(d) || true);
   const rows = {};
@@ -2988,17 +3039,15 @@ function planRender_(){
       <button class="btn ghost" onclick="planAddAccount_(${di})">+ Add account</button>
     </div>
     <div style="overflow-x:auto; margin-top:12px;"><table style="min-width:980px;">
-      <tr><th>Account</th><th class="num">Budget ${Y}</th><th class="num">Actual ${Y}</th><th class="num">Actual ${Y-1}</th><th class="num">Plan ${N} — annual</th><th class="num">or monthly ×12</th><th>Phasing</th><th title="Untick for accounts that hit the income statement but not cash (e.g. amortisation)">Cash</th></tr>`;
+      <tr><th>Account</th><th class="num">Budget ${Y}</th><th class="num">Actual ${Y}</th><th class="num">Actual ${Y-1}</th><th class="num">Plan ${N} — annual</th><th class="num">or monthly ×12</th></tr>`;
     let lastRev = null;
     rows.forEach((r,ri)=>{
-      if(lastRev!==r.isRev){ html += `<tr style="background:var(--grape-soft); font-weight:800;"><td colspan="8">${r.isRev?'Revenue':'Expenses'}</td></tr>`; lastRev = r.isRev; }
+      if(lastRev!==r.isRev){ html += `<tr style="background:var(--grape-soft); font-weight:800;"><td colspan="6">${r.isRev?'Revenue':'Expenses'}</td></tr>`; lastRev = r.isRev; }
       const tot = planTot_(r), uni = r.m.every(v=>v===r.m[0]);
       html += `<tr id="plR_${di}_${ri}" class="${tot ? '' : 'planZero'}" style="cursor:pointer;" onclick="planToggleRow_(${di},${ri})"><td>▸ ${r.gl}</td><td class="num mono">${fmt(r.bY)}</td><td class="num mono">${fmt(r.aY)}</td><td class="num mono">${fmt(r.pY)}</td>
         <td class="num" onclick="event.stopPropagation()"><input type="text" inputmode="decimal" class="mono" id="plA_${di}_${ri}" value="${fmtIn_(tot)}" style="width:130px; text-align:left;" onchange="planSetAnnual_(${di},${ri},this.value)"></td>
-        <td class="num" onclick="event.stopPropagation()"><input type="text" inputmode="decimal" class="mono" id="plM_${di}_${ri}" value="${tot && uni ? fmtIn_(r.m[0]) : ''}" style="width:110px; text-align:left;" onchange="planSetMonthly_(${di},${ri},this.value)"></td>
-        <td onclick="event.stopPropagation()"><select style="padding:4px 6px; font-size:12px;" onchange="planSetRule_(${di},${ri},'phasing',this.value)">${phasingOptions_(ruleOf_(r.gl).phasing)}</select></td>
-        <td onclick="event.stopPropagation()" style="text-align:center;">${r.isRev ? '<span style="color:var(--muted);">—</span>' : `<input type="checkbox" ${ruleOf_(r.gl).cash?'checked':''} title="Cash expense (unticked = income statement only)" onchange="planSetRule_(${di},${ri},'cash',this.checked)">`}</td></tr>
-        <tr id="plX_${di}_${ri}" class="${tot ? '' : 'planZero'}" style="display:none; background:var(--paper);"><td colspan="8"><div style="display:grid; grid-template-columns:repeat(12,minmax(70px,1fr)); gap:6px; padding:6px 4px;">
+        <td class="num" onclick="event.stopPropagation()"><input type="text" inputmode="decimal" class="mono" id="plM_${di}_${ri}" value="${tot && uni ? fmtIn_(r.m[0]) : ''}" style="width:110px; text-align:left;" onchange="planSetMonthly_(${di},${ri},this.value)"></td></tr>
+        <tr id="plX_${di}_${ri}" class="${tot ? '' : 'planZero'}" style="display:none; background:var(--paper);"><td colspan="6"><div style="display:grid; grid-template-columns:repeat(12,minmax(70px,1fr)); gap:6px; padding:6px 4px;">
         ${MONTHS.map((mn,k)=>`<div style="font-size:11px; color:var(--muted);">${mn} <span style="opacity:.7;">(${fmt(r.bm[k])})</span><input type="text" inputmode="decimal" class="mono" id="plm_${di}_${ri}_${k}" value="${fmtIn_(r.m[k])}" style="width:100%; padding:4px 6px; font-size:12px;" onchange="planSetMonth_(${di},${ri},${k},this.value)"></div>`).join('')}
         </div></td></tr>`;
     });
@@ -3040,22 +3089,9 @@ function planRefreshRow_(di,ri){
   if(tot){ [`plR_${di}_${ri}`,`plX_${di}_${ri}`].forEach(id=>{ const el = document.getElementById(id); if(el) el.classList.remove('planZero'); }); }
   planUpdateGrand_();
 }
-function planSetAnnual_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = parseNum_(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : planSpreadRule_(r, n); planRefreshRow_(di,ri); }
+function planSetAnnual_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = parseNum_(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : planSpread_(r, n); planRefreshRow_(di,ri); }
 function planSetMonthly_(di,ri,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; const n = parseNum_(v); r.m = (v===''||isNaN(n)) ? Array(12).fill(0) : Array(12).fill(n); planRefreshRow_(di,ri); }
 function planSetMonth_(di,ri,k,v){ const r = PLAN.rows[PLAN.depts[di]][ri]; r.m[k] = parseNum_(v)||0; planRefreshRow_(di,ri); }
-async function planSetRule_(di,ri,field,val){
-  const r = PLAN.rows[PLAN.depts[di]][ri], rl = ruleOf_(r.gl);
-  const next = { phasing: rl.phasing, cash: rl.cash }; next[field] = val;
-  ACCOUNT_RULES[rl.code] = { phasing: next.phasing, cash: next.cash ? 1 : 0 };
-  try{ await wCall('setAccountRule',{ gl_code: rl.code, phasing: next.phasing, cash: next.cash ? 1 : 0 }); }
-  catch(e){ toast('Rule not saved: '+e.message); }
-  if(field==='phasing' && next.phasing!=='manual'){
-    let n = 0;
-    PLAN.depts.forEach(d=>PLAN.rows[d].forEach(x=>{ const t = planTot_(x); if(String(glCode_(x.gl))===rl.code && t!==0){ x.m = planSpreadRule_(x, t); n++; } }));
-    toast('Phasing applied to '+n+' line(s) of account '+rl.code);
-  } else if(field==='cash'){ toast(next.cash ? 'Counted as cash out' : 'Income statement only — not in cash out'); }
-  planRender_();
-}
 function planUpdateGrand_(){
   try{ planCashRender_(); }catch(e){ console.error(e); }
   let rev=0, exp=0, pb=0, pa=0;
@@ -3075,7 +3111,7 @@ function planFillFromBudget_(){
   const pct = parseFloat(document.getElementById('planPct').value);
   if(isNaN(pct)){ toast('Enter a % first'); return; }
   let n = 0;
-  PLAN.depts.forEach(d=>PLAN.rows[d].forEach(r=>{ if(planTot_(r)===0 && r.bY>0){ r.m = planSpreadRule_(r, r.bY*(1+pct/100)); n++; } }));
+  PLAN.depts.forEach(d=>PLAN.rows[d].forEach(r=>{ if(planTot_(r)===0 && r.bY>0){ r.m = planSpread_(r, r.bY*(1+pct/100)); n++; } }));
   planRender_(); toast('Filled '+n+' empty rows with budget '+(pct>=0?'+':'')+pct+'%');
 }
 function planCollect_(){
@@ -3093,8 +3129,8 @@ async function planSaveDraft_(){
 function planExcel_(){
   if(!window.XLSX){ toast('Excel export is not ready — check your connection'); return; }
   const N = PLAN.year, Y = N-1;
-  const aoa = [['Department','Account','Budget '+Y,'Actual '+Y,'Actual '+(Y-1)].concat(MONTHS.map(m=>m+' '+N)).concat(['Plan '+N+' total','Phasing','Cash'])];
-  PLAN.depts.forEach(d=>PLAN.rows[d].forEach(r=>{ const rl = ruleOf_(r.gl); aoa.push([d, r.gl, r.bY, r.aY, r.pY].concat(r.m).concat([planTot_(r), rl.phasing, r.isRev ? '' : (rl.cash ? 'Cash' : 'Non-cash')])); }));
+  const aoa = [['Department','Account','Budget '+Y,'Actual '+Y,'Actual '+(Y-1)].concat(MONTHS.map(m=>m+' '+N)).concat(['Plan '+N+' total'])];
+  PLAN.depts.forEach(d=>PLAN.rows[d].forEach(r=>aoa.push([d, r.gl, r.bY, r.aY, r.pY].concat(r.m).concat([planTot_(r)]))));
   const ws = XLSX.utils.aoa_to_sheet(aoa); ws['!cols'] = [{wch:20},{wch:42}].concat(Array(15).fill({wch:13}));
   Object.keys(ws).forEach(k=>{ if(k[0]!=='!' && typeof ws[k].v==='number') ws[k].z = '#,##0;[Red]-#,##0'; });
   const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, (N+' Plan').slice(0,31));
