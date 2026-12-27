@@ -2855,9 +2855,20 @@ function ruleOf_(gl){
   const code = String(glCode_(gl)), r = ACCOUNT_RULES[code] || {};
   return { code, phasing: r.phasing || 'equal', cash: (r.cash===undefined||r.cash===null) ? !NONCASH_DEFAULT_.has(code) : !!r.cash };
 }
+function phasingOptions_(cur){
+  const o = (v,l)=>`<option value="${v}"${cur===v?' selected':''}>${l}</option>`;
+  return o('equal','Equal ×12') + o('quarterly','Quarterly') + o('actual','Like actual '+(PLAN.year-1)) + o('manual','Manual')
+    + '<optgroup label="Whole amount in one month">' + MONTHS.map((m,i)=>o('m'+(i+1), m)).join('') + '</optgroup>';
+}
 function planSpreadRule_(row, annual){
   const ph = ruleOf_(row.gl).phasing, out = Array(12).fill(0);
   if(ph==='manual') return planSpread_(row, annual);
+  const mm = /^m(\d{1,2})$/.exec(ph);
+  if(mm){ out[Number(mm[1])-1] = r2_(annual); return out; }
+  if(ph==='actual'){
+    const am = (row.am||[]).map(v=>Math.abs(Number(v)||0)), tot = am.reduce((a,b)=>a+b,0);
+    if(tot>0){ let acc = 0, last = 0; for(let i=0;i<12;i++){ out[i] = r2_(annual*am[i]/tot); acc += out[i]; if(am[i]>0) last = i; } out[last] = r2_(out[last] + annual - acc); return out; }
+  }
   if(ph==='quarterly'){ const q = r2_(annual/4); [0,3,6].forEach(i=>out[i]=q); out[9] = r2_(annual-q*3); return out; }
   let acc = 0; for(let i=0;i<11;i++){ out[i] = r2_(annual/12); acc += out[i]; } out[11] = r2_(annual-acc); return out;
 }
@@ -2918,7 +2929,8 @@ async function planOpen_(){
     rows[d] = gls.map(gl=>{
       const bm = Array(12).fill(0); b.filter(r=>r.GLAccount===gl).forEach(r=>{ const m=Number(r.Month); if(m>=1&&m<=12) bm[m-1]+=Number(r.Amount||0); });
       const bt = bm.reduce((s,v)=>s+v,0);
-      return { gl, isRev:isRevenueGL(gl), bY:bt, aY:sum(a,gl), pY:sum(p,gl), bm, shape: bt>0 ? bm.map(v=>v/bt) : Array(12).fill(1/12), m:Array(12).fill(0) };
+      const am = Array(12).fill(0); a.filter(r=>r.GLAccount===gl).forEach(r=>{ const m=Number(r.Month); if(m>=1&&m<=12) am[m-1]+=Number(r.Amount||0); });
+      return { gl, isRev:isRevenueGL(gl), bY:bt, aY:sum(a,gl), pY:sum(p,gl), bm, am, shape: bt>0 ? bm.map(v=>v/bt) : Array(12).fill(1/12), m:Array(12).fill(0) };
     }).sort((x,y)=> (x.isRev===y.isRev) ? x.gl.localeCompare(y.gl) : (x.isRev ? -1 : 1));
   });
   PLAN = { year:N, depts, rows, loaded:true };
@@ -2984,7 +2996,7 @@ function planRender_(){
       html += `<tr id="plR_${di}_${ri}" class="${tot ? '' : 'planZero'}" style="cursor:pointer;" onclick="planToggleRow_(${di},${ri})"><td>▸ ${r.gl}</td><td class="num mono">${fmt(r.bY)}</td><td class="num mono">${fmt(r.aY)}</td><td class="num mono">${fmt(r.pY)}</td>
         <td class="num" onclick="event.stopPropagation()"><input type="text" inputmode="decimal" class="mono" id="plA_${di}_${ri}" value="${fmtIn_(tot)}" style="width:130px; text-align:left;" onchange="planSetAnnual_(${di},${ri},this.value)"></td>
         <td class="num" onclick="event.stopPropagation()"><input type="text" inputmode="decimal" class="mono" id="plM_${di}_${ri}" value="${tot && uni ? fmtIn_(r.m[0]) : ''}" style="width:110px; text-align:left;" onchange="planSetMonthly_(${di},${ri},this.value)"></td>
-        <td onclick="event.stopPropagation()"><select style="padding:4px 6px; font-size:12px;" onchange="planSetRule_(${di},${ri},'phasing',this.value)">${[['equal','Equal ×12'],['quarterly','Quarterly'],['manual','Manual']].map(o=>`<option value="${o[0]}"${ruleOf_(r.gl).phasing===o[0]?' selected':''}>${o[1]}</option>`).join('')}</select></td>
+        <td onclick="event.stopPropagation()"><select style="padding:4px 6px; font-size:12px;" onchange="planSetRule_(${di},${ri},'phasing',this.value)">${phasingOptions_(ruleOf_(r.gl).phasing)}</select></td>
         <td onclick="event.stopPropagation()" style="text-align:center;">${r.isRev ? '<span style="color:var(--muted);">—</span>' : `<input type="checkbox" ${ruleOf_(r.gl).cash?'checked':''} title="Cash expense (unticked = income statement only)" onchange="planSetRule_(${di},${ri},'cash',this.checked)">`}</td></tr>
         <tr id="plX_${di}_${ri}" class="${tot ? '' : 'planZero'}" style="display:none; background:var(--paper);"><td colspan="8"><div style="display:grid; grid-template-columns:repeat(12,minmax(70px,1fr)); gap:6px; padding:6px 4px;">
         ${MONTHS.map((mn,k)=>`<div style="font-size:11px; color:var(--muted);">${mn} <span style="opacity:.7;">(${fmt(r.bm[k])})</span><input type="text" inputmode="decimal" class="mono" id="plm_${di}_${ri}_${k}" value="${fmtIn_(r.m[k])}" style="width:100%; padding:4px 6px; font-size:12px;" onchange="planSetMonth_(${di},${ri},${k},this.value)"></div>`).join('')}
