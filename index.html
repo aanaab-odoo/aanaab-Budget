@@ -3032,7 +3032,7 @@ function projInYear_(p, N){
 }
 function projMonthly_(p, year){
   const d = p.data||{}, months = ymRange_(d.start, d.end), z = ()=>Array(12).fill(0), cin = z(), cost = z(), rev = z();
-  const costs = (d.costs||[]).filter(c=>Number(c.amount)), T = costs.reduce((s,c)=>s+Number(c.amount||0),0), share = {};
+  const costs = (d.costs||[]).filter(c=>Number(c.amount)); let T = costs.reduce((s,c)=>s+Number(c.amount||0),0), share = {};
   if(d.costMonthly && Object.keys(d.costMonthly).length){ const tt = sumA_(Object.values(d.costMonthly))||1; Object.keys(d.costMonthly).forEach(k=>{ share[k] = Number(d.costMonthly[k]||0)/tt; }); }
   else months.forEach(k=>{ share[k] = 1/months.length; });
   Object.keys(share).forEach(k=>{ if(ymYear_(k)===year) cost[Number(k.slice(5,7))-1] += T*share[k]; });
@@ -3040,8 +3040,19 @@ function projMonthly_(p, year){
   const revRows = derived ? (months.length && d.contract ? months.map(k=>({ ym:k, amount:Number(d.contract)/months.length })) : []) : d.revenue;
   const split = (rows, arr)=>{ let before = 0, after = 0; rows.forEach(r=>{ if(!r.ym) return; const y = ymYear_(r.ym), a = Number(r.amount)||0; if(y===year) arr[Number(r.ym.slice(5,7))-1] += a; else if(y<year) before += a; else after += a; }); return { before, after }; };
   const rv = split(revRows, rev), cl = split(d.receipts||[], cin), vr = 1+vatRate_(), cinNet = cin.slice(); for(let i=0;i<12;i++) cin[i] = cinNet[i]*vr;
-  const accts = costs.map(c=>{ const m = z(); Object.keys(share).forEach(k=>{ if(ymYear_(k)===year) m[Number(k.slice(5,7))-1] += Number(c.amount)*share[k]; }); return { gl:c.gl, m }; });
-  return { cin, cinNet, cost, rev, accts, total:T, costYear:sumA_(cost), contract:Number(d.contract)||0, revYear:sumA_(rev), cinYear:sumA_(cin), cinYearNet:sumA_(cinNet), revBefore:rv.before, revAfter:rv.after, cinBefore:cl.before*vr, cinAfter:cl.after*vr, revDerived:derived };
+  let accts = costs.map(c=>{ const m = z(); Object.keys(share).forEach(k=>{ if(ymYear_(k)===year) m[Number(k.slice(5,7))-1] += Number(c.amount)*share[k]; }); return { gl:c.gl, m }; });
+  const pays = (d.payments||[]).filter(x=>x.ym && Number(x.amount)); const inVat = z(); let costYearV = null;
+  if(pays.length){
+    const vr0 = vatRate_(), by = {}; costYearV = 0; T = 0; for(let i=0;i<12;i++) cost[i] = 0;
+    const put = (gl, ym, v)=>{ if(ymYear_(ym)!==year) return; const i = Number(ym.slice(5,7))-1; (by[gl] || (by[gl] = z()))[i] += v; cost[i] += v; };
+    pays.forEach(x=>{
+      const gross = Number(x.amount), ex = x.vat ? gross/(1+vr0) : gross, wht = ex*(Number(x.wht)||0)/100; T += ex;
+      put(x.gl||'', x.ym, gross-wht); if(wht) put(x.gl||'', shiftYm_(x.ym,1), wht);
+      if(ymYear_(x.ym)===year){ costYearV += ex; if(x.vat) inVat[Number(x.ym.slice(5,7))-1] += gross-ex; }
+    });
+    accts = Object.keys(by).map(gl=>({ gl, m:by[gl] }));
+  }
+  return { cin, cinNet, inVat, cost, rev, accts, total:T, costYear:costYearV===null ? sumA_(cost) : costYearV, hasPays:pays.length>0, contract:Number(d.contract)||0, revYear:sumA_(rev), cinYear:sumA_(cin), cinYearNet:sumA_(cinNet), revBefore:rv.before, revAfter:rv.after, cinBefore:cl.before*vr, cinAfter:cl.after*vr, revDerived:derived };
 }
 const isProjDept_ = d => /project/i.test(String(d||''));
 let CC_SRC = 'auto';
@@ -3087,9 +3098,9 @@ async function cashBuildYear_(N){
     });
   }
   const revAllocated = sumA_(projects.map(p=>projMonthly_(p,N).revYear));
-  const vatBase = { prev:Array(12).fill(0), cur:Array(12).fill(0) };
-  PROJ.list.filter(p=>p.status!=='cancelled' && projInYear_(p, Number(N)-1)).forEach(p=>projMonthly_(p, Number(N)-1).cinNet.forEach((v,i)=>vatBase.prev[i]+=v));
-  projects.forEach(p=>projMonthly_(p, N).cinNet.forEach((v,i)=>vatBase.cur[i]+=v));
+  const vatBase = { prev:Array(12).fill(0), cur:Array(12).fill(0), inPrev:Array(12).fill(0), inCur:Array(12).fill(0) };
+  PROJ.list.filter(p=>p.status!=='cancelled' && projInYear_(p, Number(N)-1)).forEach(p=>{ const pm = projMonthly_(p, Number(N)-1); pm.cinNet.forEach((v,i)=>vatBase.prev[i]+=v); pm.inVat.forEach((v,i)=>vatBase.inPrev[i]+=v); });
+  projects.forEach(p=>{ const pm = projMonthly_(p, N); pm.cinNet.forEach((v,i)=>vatBase.cur[i]+=v); pm.inVat.forEach((v,i)=>vatBase.inCur[i]+=v); });
   return { N, lines, collections, vatBase, aT: actualsThrough_(N), projects, revPool, revAllocated, poolAnnual, allocated, rest, src: useDraft?'draft':'published', hasDraft, draftAt: hasDraft ? draft.updated_at : null, candidates:Object.values(candidates).sort((a,b)=>Math.abs(b.annual)-Math.abs(a.annual)), pcogs:[...pcogs] };
 }
 function srcSelect_(){
@@ -3122,10 +3133,10 @@ function renderProjectsCash_(){ return renderCashFlow_(); }
 function vatCompute_(){
   const N = CC.N, r = vatRate_(); let man = {}; try{ man = JSON.parse((STATE.settings && STATE.settings['vat_manual_'+N]) || '{}'); }catch(e){}
   const q = (arr,a)=>sumA_(arr.slice(a,a+3)), monthly = Array(12).fill(0);
-  const defs = [ { m:0, label:'31 Jan', quarter:'Q4 '+(N-1), net:q(CC.vatBase.prev,9) }, { m:3, label:'30 Apr', quarter:'Q1 '+N, net:q(CC.vatBase.cur,0) }, { m:6, label:'31 Jul', quarter:'Q2 '+N, net:q(CC.vatBase.cur,3) }, { m:9, label:'31 Oct', quarter:'Q3 '+N, net:q(CC.vatBase.cur,6) } ];
-  const items = defs.map(d=>{ const auto = d.net*r, mv = man[String(d.m+1)], has = !(mv===undefined || mv===null || mv===''); const amount = has ? Number(mv) : auto; monthly[d.m] = amount; return Object.assign({}, d, { auto, manual: has ? Number(mv) : null, amount }); });
-  const n4 = q(CC.vatBase.cur,9);
-  return { rate:r, items, monthly, q4:{ label:'31 Jan '+(N+1), quarter:'Q4 '+N, net:n4, auto:n4*r } };
+  const defs = [ { m:0, label:'31 Jan', quarter:'Q4 '+(N-1), net:q(CC.vatBase.prev,9), inv:q(CC.vatBase.inPrev,9) }, { m:3, label:'30 Apr', quarter:'Q1 '+N, net:q(CC.vatBase.cur,0), inv:q(CC.vatBase.inCur,0) }, { m:6, label:'31 Jul', quarter:'Q2 '+N, net:q(CC.vatBase.cur,3), inv:q(CC.vatBase.inCur,3) }, { m:9, label:'31 Oct', quarter:'Q3 '+N, net:q(CC.vatBase.cur,6), inv:q(CC.vatBase.inCur,6) } ];
+  const items = defs.map(d=>{ const auto = d.net*r - d.inv, mv = man[String(d.m+1)], has = !(mv===undefined || mv===null || mv===''); const amount = has ? Number(mv) : auto; monthly[d.m] = amount; return Object.assign({}, d, { auto, manual: has ? Number(mv) : null, amount }); });
+  const n4 = q(CC.vatBase.cur,9), i4 = q(CC.vatBase.inCur,9);
+  return { rate:r, items, monthly, q4:{ label:'31 Jan '+(N+1), quarter:'Q4 '+N, net:n4, inv:i4, auto:n4*r-i4 } };
 }
 async function vatSave_(key, value){ try{ await wCall('setSetting',{ key, value:String(value) }); STATE.settings = STATE.settings || {}; STATE.settings[key] = String(value); }catch(e){ toast('Not saved: '+e.message); } }
 async function vatSetManual_(m, v){
@@ -3140,9 +3151,9 @@ function cfRenderVat_(){
   el.innerHTML = `<div class="card" style="margin-bottom:14px;"><div style="display:flex; gap:18px; flex-wrap:wrap; align-items:center; margin-bottom:8px;"><div style="font-weight:800;">VAT payable on collections — paid at the end of the month after each quarter</div>
     <label style="font-size:13px; display:inline-flex; gap:6px; align-items:center;">VAT rate % <input type="text" inputmode="decimal" class="mono" value="${v.rate*100}" style="width:70px; text-align:right;" onchange="vatSetRate_(this.value)"></label></div>
     <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">Collections are entered excluding VAT; the cash in adds the VAT, and the VAT collected in a quarter is paid on its due date. Type an amount to override the automatic figure; clear it to go back to automatic.</div>
-    <div style="overflow-x:auto;"><table><tr><th>Due</th><th>For collections of</th><th class="num">Collections excl. VAT</th><th class="num">Automatic VAT</th><th class="num">Your amount (optional)</th><th class="num">Payment in the plan</th></tr>
-    ${v.items.map(it=>`<tr><td>${it.label} ${N}</td><td>${it.quarter}</td><td class="num mono">${fmt(it.net)}</td><td class="num mono">${fmt(it.auto)}</td><td class="num"><input type="text" inputmode="decimal" class="mono" value="${it.manual===null?'':fmtIn_(it.manual)}" style="width:130px; text-align:right;" onchange="vatSetManual_(${it.m+1},this.value)"></td><td class="num mono" style="font-weight:800;">${fmt(it.amount)}</td></tr>`).join('')}
-    <tr style="color:var(--muted);"><td>${v.q4.label}</td><td>${v.q4.quarter} <i>(next year)</i></td><td class="num mono">${fmt(v.q4.net)}</td><td class="num mono">${fmt(v.q4.auto)}</td><td></td><td class="num mono">not in ${N}</td></tr></table></div></div>`;
+    <div style="overflow-x:auto;"><table><tr><th>Due</th><th>For collections of</th><th class="num">Collections excl. VAT</th><th class="num">Input VAT on project payments</th><th class="num">Automatic VAT (output − input)</th><th class="num">Your amount (optional)</th><th class="num">Payment in the plan</th></tr>
+    ${v.items.map(it=>`<tr><td>${it.label} ${N}</td><td>${it.quarter}</td><td class="num mono">${fmt(it.net)}</td><td class="num mono">${fmt(it.inv)}</td><td class="num mono">${fmt(it.auto)}</td><td class="num"><input type="text" inputmode="decimal" class="mono" value="${it.manual===null?'':fmtIn_(it.manual)}" style="width:130px; text-align:right;" onchange="vatSetManual_(${it.m+1},this.value)"></td><td class="num mono" style="font-weight:800;">${fmt(it.amount)}</td></tr>`).join('')}
+    <tr style="color:var(--muted);"><td>${v.q4.label}</td><td>${v.q4.quarter} <i>(next year)</i></td><td class="num mono">${fmt(v.q4.net)}</td><td class="num mono">${fmt(v.q4.inv)}</td><td class="num mono">${fmt(v.q4.auto)}</td><td></td><td class="num mono">not in ${N}</td></tr></table></div></div>`;
 }
 function cfTotals_(){
   const cashL = CC.lines.filter(l=>l.cash), z = ()=>Array(12).fill(0), out = z(), act = z(), nonc = z();
@@ -3444,9 +3455,9 @@ function pcRender_(){
   </table></div><div style="font-size:12px; color:var(--muted); margin-top:8px;">Revenue recognised reduces the revenue target; collections are cash only. A collection in ${N} for revenue recognised in an earlier year is cash in ${N} but does not touch the ${N} target.</div></div>`;
   if(PROJ.editing) pcRenderEditor_();
 }
-function pcBlank_(N){ return { id:null, name:'', year:N, status:'active', data:{ analytic:'', contract:0, start:N+'-01', end:N+'-12', costs:[{ gl:'', amount:0 }], costMonthly:null, revenue:[], receipts:[] } }; }
+function pcBlank_(N){ return { id:null, name:'', year:N, status:'active', data:{ analytic:'', contract:0, start:N+'-01', end:N+'-12', costs:[{ gl:'', amount:0 }], costMonthly:null, revenue:[], receipts:[], payments:[] } }; }
 function pcNew_(){ PROJ.editing = pcBlank_(CC.N); pcRenderEditor_(); document.getElementById('pcEditor').scrollIntoView({block:'start'}); }
-function pcEdit_(id){ const p = PROJ.list.find(x=>x.id===id); if(!p) return; PROJ.editing = JSON.parse(JSON.stringify(p)); const d = PROJ.editing.data; d.revenue = d.revenue||[]; d.receipts = d.receipts||[]; pcRenderEditor_(); document.getElementById('pcEditor').scrollIntoView({block:'start'}); }
+function pcEdit_(id){ const p = PROJ.list.find(x=>x.id===id); if(!p) return; PROJ.editing = JSON.parse(JSON.stringify(p)); const d = PROJ.editing.data; d.revenue = d.revenue||[]; d.receipts = d.receipts||[]; d.payments = d.payments||[]; pcRenderEditor_(); document.getElementById('pcEditor').scrollIntoView({block:'start'}); }
 function pcCancel_(){ PROJ.editing = null; document.getElementById('pcEditor').innerHTML = ''; }
 function pcYearBreak_(rows){ const by = {}; (rows||[]).forEach(r=>{ if(r.ym) by[ymYear_(r.ym)] = (by[ymYear_(r.ym)]||0)+(Number(r.amount)||0); }); return Object.keys(by).sort().map(y=>y+': '+fmt(by[y])).join(' · ') || '—'; }
 function pcRowsEditor_(kind, rows){
@@ -3483,13 +3494,18 @@ function pcRenderEditor_(){
     <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px; align-items:center;"><button class="btn ghost" onclick="PROJ.editing.data.receipts.push({ym:'${d.start||''}',amount:0}); pcRenderEditor_()">+ Add payment</button>
       <button class="btn ghost" onclick="pcFill_('receipts','equal')">Equal over project months</button><button class="btn ghost" onclick="pcFill_('receipts','5050')">50% at start / 50% at end</button>
       <span style="font-size:13px;">Same as revenue, collected <select id="pcDelay" style="padding:4px 6px;">${[0,1,2,3,4,5,6,9,12].map(n=>`<option value="${n}" ${n===3?'selected':''}>${n}</option>`).join('')}</select> months later</span><button class="btn ghost" onclick="pcCopyRev_()">Apply</button></div>
-    ${h('3) Cost budget by account <span style="font-weight:500; color:var(--muted);">— total '+fmt(T)+' · margin '+(C?Math.round((C-T)/C*100)+'%':'—')+'. Only the part inside a year counts against that year&#39;s cost pool</span>')}
+    ${h('3) Cost estimate by account <span style="font-weight:500; color:var(--muted);">— used only until you enter actual payments in section 4 · total '+fmt(T)+' · margin '+(C?Math.round((C-T)/C*100)+'%':'—')+'. Only the part inside a year counts against that year&#39;s cost pool</span>')}
     <table style="margin-top:6px;">${d.costs.map((c,i)=>`<tr><td><input type="text" list="pcGl" value="${(c.gl||'').replace(/"/g,'&quot;')}" placeholder="e.g. 551010 Projects COGS" style="min-width:320px;" onchange="PROJ.editing.data.costs[${i}].gl=this.value"></td><td><input type="text" inputmode="decimal" class="mono" value="${fmtIn_(c.amount)}" style="width:150px;" onchange="PROJ.editing.data.costs[${i}].amount=parseNum_(this.value)||0; pcRenderEditor_()"></td><td><button class="btn ghost" style="padding:2px 9px;" onclick="PROJ.editing.data.costs.splice(${i},1); pcRenderEditor_()">✕</button></td></tr>`).join('')}</table>
     <button class="btn ghost" style="margin-top:6px;" onclick="PROJ.editing.data.costs.push({gl:'',amount:0}); pcRenderEditor_()">+ Add account</button>
     <div style="margin-top:12px; font-weight:700;">When the costs are paid
       <label style="font-weight:500; margin-left:14px;"><input type="radio" name="pcCm" ${manual?'':'checked'} onchange="PROJ.editing.data.costMonthly=null; pcRenderEditor_()"> Equal over the project months (${months.length})</label>
       <label style="font-weight:500; margin-left:14px;"><input type="radio" name="pcCm" ${manual?'checked':''} onchange="pcCostManual_()"> Manual per month</label></div>
     ${manual ? `<div style="display:grid; grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:6px; margin-top:8px;">${months.map(k=>`<div style="font-size:11px; color:var(--muted);">${k}<input type="text" inputmode="decimal" class="mono" value="${fmtIn_(d.costMonthly[k])}" style="width:100%; padding:4px 6px;" onchange="PROJ.editing.data.costMonthly['${k}']=parseNum_(this.value)||0; pcRenderEditor_()"></div>`).join('')}</div>${small('Only the proportions matter — they are applied to the cost budget total.')}` : ''}
+    ${h('4) Actual supplier payments <span style="font-weight:500; color:var(--muted);">— once you enter any row here it replaces the estimate in section 3</span>')}
+    ${small('One row per payment: account, month paid, amount. Tick "incl. VAT" for a local supplier: the VAT part is treated as input VAT and reduces the VAT you pay for that quarter. Withholding tax % is taken out of the amount (on the amount excl. VAT) and paid to the tax authority the following month — the total cash out stays the same.')}
+    <table style="margin-top:6px;">${(d.payments||[]).map((x,i)=>`<tr><td><input type="text" list="pcGl" value="${(x.gl||'').replace(/"/g,'&quot;')}" placeholder="Account" style="min-width:260px;" onchange="PROJ.editing.data.payments[${i}].gl=this.value"></td><td><input type="month" value="${x.ym||''}" onchange="PROJ.editing.data.payments[${i}].ym=this.value; pcRenderEditor_()"></td><td><input type="text" inputmode="decimal" class="mono" value="${fmtIn_(x.amount)}" style="width:140px;" onchange="PROJ.editing.data.payments[${i}].amount=parseNum_(this.value)||0; pcRenderEditor_()"></td><td><label style="font-size:13px;"><input type="checkbox" ${x.vat?'checked':''} onchange="PROJ.editing.data.payments[${i}].vat=this.checked; pcRenderEditor_()"> incl. VAT</label></td><td><label style="font-size:13px;">WHT % <input type="text" inputmode="decimal" class="mono" value="${x.wht||''}" style="width:55px;" onchange="PROJ.editing.data.payments[${i}].wht=parseNum_(this.value)||0; pcRenderEditor_()"></label></td><td><button class="btn ghost" style="padding:2px 9px;" onclick="PROJ.editing.data.payments.splice(${i},1); pcRenderEditor_()">✕</button></td></tr>`).join('')}</table>
+    <button class="btn ghost" style="margin-top:6px;" onclick="PROJ.editing.data.payments.push({gl:'',ym:'${d.start||''}',amount:0,vat:false,wht:0}); pcRenderEditor_()">+ Add payment</button>
+    ${(d.payments||[]).length ? small('Total payments (excl. VAT): '+fmt(sumA_((d.payments||[]).map(x=>(Number(x.amount)||0)/(x.vat?1+vatRate_():1))))+' · input VAT: '+fmt(sumA_((d.payments||[]).filter(x=>x.vat).map(x=>(Number(x.amount)||0)-(Number(x.amount)||0)/(1+vatRate_()))))) : ''}
     <div style="display:flex; gap:10px; margin-top:18px;"><button class="btn gold" onclick="pcSave_()">Save project</button><button class="btn ghost" onclick="pcCancel_()">Cancel</button></div></div>`;
 }
 function pcCostManual_(){ const d = PROJ.editing.data, ms = ymRange_(d.start, d.end); d.costMonthly = {}; ms.forEach(k=>d.costMonthly[k] = 1); pcRenderEditor_(); }
@@ -3510,7 +3526,7 @@ async function pcSave_(){
   if(!String(e.name||'').trim()){ toast('Give the project a name'); return; }
   if(!e.data.start || !e.data.end || e.data.start>e.data.end){ toast('Check the start and end months'); return; }
   e.year = Number(String(e.data.start).slice(0,4)) || e.year; e.data.revenue = (e.data.revenue||[]).filter(r=>r.ym && Number(r.amount)); e.data.receipts = (e.data.receipts||[]).filter(r=>r.ym && Number(r.amount));
-  e.data.costs = e.data.costs.filter(c=>String(c.gl||'').trim() && Number(c.amount));
+  e.data.payments = (e.data.payments||[]).filter(x=>x.ym && Number(x.amount)); e.data.costs = e.data.costs.filter(c=>String(c.gl||'').trim() && Number(c.amount));
   try{ await wCall('saveProject',{ id:e.id, name:e.name.trim(), year:e.year, status:e.status, data:e.data }); }catch(err){ toast('Not saved: '+err.message); return; }
   PROJ.editing = null; toast('Project saved'); renderProjectsCash_();
 }
