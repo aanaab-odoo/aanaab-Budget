@@ -3046,9 +3046,9 @@ function projMonthly_(p, year){
     const vr0 = vatRate_(), by = {}; costYearV = 0; T = 0; for(let i=0;i<12;i++) cost[i] = 0;
     const put = (gl, ym, v)=>{ if(ymYear_(ym)!==year) return; const i = Number(ym.slice(5,7))-1; (by[gl] || (by[gl] = z()))[i] += v; cost[i] += v; };
     pays.forEach(x=>{
-      const gross = Number(x.amount), ex = x.vat ? gross/(1+vr0) : gross, wht = ex*(Number(x.wht)||0)/100; T += ex;
-      put(x.gl||'', x.ym, gross-wht); if(wht) put(x.gl||'', shiftYm_(x.ym,1), wht);
-      if(ymYear_(x.ym)===year){ costYearV += ex; if(x.vat) inVat[Number(x.ym.slice(5,7))-1] += gross-ex; }
+      const gross = Number(x.amount), ex = x.vat ? gross/(1+vr0) : gross, wht = ex*(Number(x.wht)||0)/100; T += ex+wht;
+      put(x.gl||'', x.ym, gross); if(wht) put(x.gl||'', shiftYm_(x.ym,1), wht);
+      if(ymYear_(x.ym)===year){ costYearV += ex; if(ymYear_(shiftYm_(x.ym,1))===year) costYearV += wht; if(x.vat) inVat[Number(x.ym.slice(5,7))-1] += gross-ex; }
     });
     accts = Object.keys(by).map(gl=>({ gl, m:by[gl] }));
   }
@@ -3084,8 +3084,10 @@ async function cashBuildYear_(N){
   let collections = Array(12).fill(0), allocated = 0, rest = poolAnnual;
   if(projects.length){
     allocated = sumA_(projects.map(p=>projMonthly_(p,N).costYear)); rest = Math.max(0, poolAnnual-allocated);
-    const f = poolAnnual>0 ? rest/poolAnnual : 0, poolDept = pool.length ? pool[0].dept : 'Project';
-    pool.forEach(l=>{ l.plan = l.plan.map(v=>v*f); l.annual *= f; l.f = f; l.tag = 'unallocated'; });
+    const poolDept = pool.length ? pool[0].dept : 'Project';
+    const pn = new Set(projects.map(p=>String(p.data.analytic||p.name).trim().toLowerCase())), own = pool.filter(l=>pn.has(projOf_(l.label).trim().toLowerCase())), ownSet = new Set(own), pool2 = pool.filter(l=>!ownSet.has(l)), O = sumA_(pool2.map(l=>l.annual));
+    own.forEach(l=>{ l.plan = Array(12).fill(0); l.annual = 0; l.f = 0; l.tag = 'replaced'; });
+    pool2.forEach(l=>{ const ff = O>0 ? rest/O : 0; l.plan = l.plan.map(v=>v*ff); l.annual *= ff; l.f = ff; l.tag = 'unallocated'; });
     projects.forEach(p=>{
       const pm = projMonthly_(p,N), pr = p.data.analytic || p.name;
       pm.cin.forEach((v,i)=>collections[i]+=v);
@@ -3101,6 +3103,7 @@ async function cashBuildYear_(N){
   const vatBase = { prev:Array(12).fill(0), cur:Array(12).fill(0), inPrev:Array(12).fill(0), inCur:Array(12).fill(0) };
   PROJ.list.filter(p=>p.status!=='cancelled' && projInYear_(p, Number(N)-1)).forEach(p=>{ const pm = projMonthly_(p, Number(N)-1); pm.cinNet.forEach((v,i)=>vatBase.prev[i]+=v); pm.inVat.forEach((v,i)=>vatBase.inPrev[i]+=v); });
   projects.forEach(p=>{ const pm = projMonthly_(p, N); pm.cinNet.forEach((v,i)=>vatBase.cur[i]+=v); pm.inVat.forEach((v,i)=>vatBase.inCur[i]+=v); });
+  { const vv = vatCompute_({ N, vatBase }), z0 = Array(12).fill(0); lines.push({ dept:'Unassigned', gl:'VAT-RECON', name:'VAT reconciliation', label:'VAT reconciliation', annual:sumA_(vv.monthly), annualBase:sumA_(vv.monthly), f:1, am:z0.slice(), bm:z0.slice(), plan:vv.monthly.slice(), act:z0.slice(), cash:true, tag:'vat', manual:false }); }
   return { N, lines, collections, vatBase, aT: actualsThrough_(N), projects, revPool, revAllocated, poolAnnual, allocated, rest, src: useDraft?'draft':'published', hasDraft, draftAt: hasDraft ? draft.updated_at : null, candidates:Object.values(candidates).sort((a,b)=>Math.abs(b.annual)-Math.abs(a.annual)), pcogs:[...pcogs] };
 }
 function srcSelect_(){
@@ -3130,21 +3133,22 @@ async function renderCashFlow_(){
 }
 function renderCashControl_(){ return renderCashFlow_(); }
 function renderProjectsCash_(){ return renderCashFlow_(); }
-function vatCompute_(){
-  const N = CC.N, r = vatRate_(); let man = {}; try{ man = JSON.parse((STATE.settings && STATE.settings['vat_manual_'+N]) || '{}'); }catch(e){}
+function vatCompute_(cc){
+  cc = cc || CC; const N = cc.N, r = vatRate_(); let man = {}; try{ man = JSON.parse((STATE.settings && STATE.settings['vat_manual_'+N]) || '{}'); }catch(e){}
   const q = (arr,a)=>sumA_(arr.slice(a,a+3)), monthly = Array(12).fill(0);
-  const defs = [ { m:0, label:'31 Jan', quarter:'Q4 '+(N-1), net:q(CC.vatBase.prev,9), inv:q(CC.vatBase.inPrev,9) }, { m:3, label:'30 Apr', quarter:'Q1 '+N, net:q(CC.vatBase.cur,0), inv:q(CC.vatBase.inCur,0) }, { m:6, label:'31 Jul', quarter:'Q2 '+N, net:q(CC.vatBase.cur,3), inv:q(CC.vatBase.inCur,3) }, { m:9, label:'31 Oct', quarter:'Q3 '+N, net:q(CC.vatBase.cur,6), inv:q(CC.vatBase.inCur,6) } ];
+  const defs = [ { m:0, label:'31 Jan', quarter:'Q4 '+(N-1), net:q(cc.vatBase.prev,9), inv:q(cc.vatBase.inPrev,9) }, { m:3, label:'30 Apr', quarter:'Q1 '+N, net:q(cc.vatBase.cur,0), inv:q(cc.vatBase.inCur,0) }, { m:6, label:'31 Jul', quarter:'Q2 '+N, net:q(cc.vatBase.cur,3), inv:q(cc.vatBase.inCur,3) }, { m:9, label:'31 Oct', quarter:'Q3 '+N, net:q(cc.vatBase.cur,6), inv:q(cc.vatBase.inCur,6) } ];
   const items = defs.map(d=>{ const auto = d.net*r - d.inv, mv = man[String(d.m+1)], has = !(mv===undefined || mv===null || mv===''); const amount = has ? Number(mv) : auto; monthly[d.m] = amount; return Object.assign({}, d, { auto, manual: has ? Number(mv) : null, amount }); });
-  const n4 = q(CC.vatBase.cur,9), i4 = q(CC.vatBase.inCur,9);
+  const n4 = q(cc.vatBase.cur,9), i4 = q(cc.vatBase.inCur,9);
   return { rate:r, items, monthly, q4:{ label:'31 Jan '+(N+1), quarter:'Q4 '+N, net:n4, inv:i4, auto:n4*r-i4 } };
 }
 async function vatSave_(key, value){ try{ await wCall('setSetting',{ key, value:String(value) }); STATE.settings = STATE.settings || {}; STATE.settings[key] = String(value); }catch(e){ toast('Not saved: '+e.message); } }
+function vatSync_(){ const l = CC.lines.find(x=>x.tag==='vat'); if(l){ const v = vatCompute_(); l.plan = v.monthly.slice(); l.annual = l.annualBase = sumA_(v.monthly); } }
 async function vatSetManual_(m, v){
   const N = CC.N; let man = {}; try{ man = JSON.parse((STATE.settings && STATE.settings['vat_manual_'+N]) || '{}'); }catch(e){}
   if(String(v).trim()==='') delete man[String(m)]; else man[String(m)] = parseNum_(v)||0;
-  await vatSave_('vat_manual_'+N, JSON.stringify(man)); renderCfTab_();
+  await vatSave_('vat_manual_'+N, JSON.stringify(man)); vatSync_(); renderCfTab_();
 }
-async function vatSetRate_(v){ const n = parseNum_(v); await vatSave_('vat_rate', isFinite(n) ? n : 15); renderCfTab_(); }
+async function vatSetRate_(v){ const n = parseNum_(v); await vatSave_('vat_rate', isFinite(n) ? n : 15); await renderCashFlow_(); }
 function cfRenderVat_(){
   const el = document.getElementById('cfVat'); if(!el || !CC) return;
   const v = vatCompute_(), N = CC.N;
@@ -3159,11 +3163,11 @@ function cfTotals_(){
   const cashL = CC.lines.filter(l=>l.cash), z = ()=>Array(12).fill(0), out = z(), act = z(), nonc = z();
   cashL.forEach(l=>{ l.plan.forEach((v,i)=>out[i]+=v); l.act.forEach((v,i)=>act[i]+=v); });
   CC.lines.filter(l=>!l.cash).forEach(l=>l.plan.forEach((v,i)=>nonc[i]+=v));
-  const cin = CC.collections.slice(), opening = Number(STATE.settings && STATE.settings['opening_cash_'+CC.N])||0, vat = vatCompute_().monthly;
-  let run = opening; const net = cin.map((v,i)=>v-out[i]-vat[i]), closing = net.map(v=>run+=v);
+  const cin = CC.collections.slice(), opening = Number(STATE.settings && STATE.settings['opening_cash_'+CC.N])||0;
+  let run = opening; const net = cin.map((v,i)=>v-out[i]), closing = net.map(v=>run+=v);
   let actClosing = null, actNet = null;
   if(CC.bank){ let r2 = Number(CC.bank.opening)||0; actNet = CC.bank.net.map(Number); actClosing = actNet.map((v,i)=>{ r2 += v; return i<CC.aT ? r2 : null; }); }
-  return { out, act, nonc, cin, vat, net, closing, opening, actClosing, actNet };
+  return { out, act, nonc, cin, net, closing, opening, actClosing, actNet };
 }
 async function cfSetOpening_(v){
   const n = typeof v==='number' ? v : (parseNum_(v)||0);
@@ -3200,8 +3204,7 @@ function cfRenderSummary_(){
     <div style="overflow-x:auto;"><table style="min-width:1200px;">${hdr}
       ${row('Opening balance', opn, 'color:var(--muted);', null, null)}
       ${row('+ Cash in — project collections (incl. VAT)', t.cin, 'font-weight:700;', 'in')}
-      ${row('− Cash out — operating &amp; project costs', t.out.map(v=>-v), 'font-weight:700;', 'out')}
-      ${row('− VAT paid on collections (quarterly)', t.vat.map(v=>-v), 'font-weight:700;', 'out')}
+      ${row('− Cash out — operating, project costs &amp; VAT paid', t.out.map(v=>-v), 'font-weight:700;', 'out')}
       ${row('Net cash flow', t.net, 'font-weight:800; border-top:2px solid var(--line);')}
       ${row('Closing balance (plan)', t.closing, 'font-weight:800; background:var(--grape-soft);', null, t.closing[11])}
       ${actRows}
@@ -3234,7 +3237,7 @@ function ccSet_(k,v){ if(k==='mode') ccMode = v; if(k==='dept') ccDept = v; if(k
 function ccFindLine_(ek){ const [dept,label] = decodeURIComponent(ek).split('\u0001'); return CC.lines.find(l=>l.dept===dept && l.label===label); }
 function ccRecalc_(){
   CC.lines.forEach(l=>{
-    if(l.tag==='project') return;
+    if(l.tag==='project' || l.tag==='vat' || l.tag==='replaced') return;
     l.cash = ruleOf_(l.label, l.dept).cash;
     if(CASH_MANUAL[cashKey_(CC.N, l.dept, l.label)]){ l.manual = true; return; }
     l.manual = false; l.plan = cashMonths_(CC.N, l.dept, l.label, l.annualBase, l.am, l.bm).map(v=>v*(l.f||1));
@@ -3305,8 +3308,8 @@ function renderCashControlTable_(){
     const open = !!ccOpen[g.dept];
     body += `<tr style="font-weight:800; background:var(--grape-soft); cursor:pointer;" onclick="ccToggle_('${g.dept.replace(/'/g,"\\'")}')"><td>${open?'▾':'▸'} ${g.dept}</td>${cellsFor(g.plan, g.act, ccMode)}</tr>`;
     if(open) g.lines.filter(l=>ccShowZero || Math.abs(sumA_(l.plan))>0.5 || Math.abs(sumA_(l.act))>0.5).forEach(l=>{
-      const locked = l.tag==='project' || l.tag==='unallocated', rl = ruleOf_(l.label, l.dept), ek = encodeURIComponent(l.dept+'\u0001'+l.label);
-      const ctrl = locked ? `<div style="font-size:11px; color:var(--muted);">${l.tag==='project'?'from Projects Cash':'unallocated pool (follows Projects Cash)'}</div>`
+      const locked = l.tag==='project' || l.tag==='unallocated' || l.tag==='vat' || l.tag==='replaced', rl = ruleOf_(l.label, l.dept), ek = encodeURIComponent(l.dept+'\u0001'+l.label);
+      const ctrl = locked ? `<div style="font-size:11px; color:var(--muted);">${l.tag==='project'?'from Projects Cash':(l.tag==='vat'?'VAT paid (output − input), from the VAT table above':(l.tag==='replaced'?'replaced by the project payments':'unallocated pool (follows Projects Cash)'))}</div>`
         : `<div style="display:flex; gap:6px; align-items:center; margin-top:3px;"><select style="padding:2px 4px; font-size:11px;" onclick="event.stopPropagation()" onchange="ccSetRule_('${ek}','phasing',this.value)">${phasingOptions_(rl.phasing, N)}</select>
            <label style="font-size:11px; display:inline-flex; gap:3px; align-items:center;"><input type="checkbox" ${rl.cash?'checked':''} onchange="ccSetRule_('${ek}','cash',this.checked)"> cash</label>
            ${l.manual?`<button class="btn ghost" style="padding:1px 7px; font-size:11px;" title="Back to the phasing" onclick="ccResetLine_('${ek}')">↺ manual</button>`:''}</div>`;
@@ -3348,8 +3351,7 @@ async function ccExcel_(btn){
       const opn = t.closing.map((v,i)=>i===0?t.opening:t.closing[i-1]);
       styleRow(wf.addRow(['Opening bank balance'].concat(opn).concat([t.opening])), 'memo');
       styleRow(wf.addRow(['Cash in — project collections (incl. VAT)'].concat(t.cin).concat([sumA_(t.cin)])), 'line');
-      styleRow(wf.addRow(['Cash out — operating & project costs'].concat(t.out.map(v=>-v)).concat([-sumA_(t.out)])), 'line');
-      styleRow(wf.addRow(['− VAT paid on collections (quarterly)'].concat(t.vat.map(v=>-v)).concat([-sumA_(t.vat)])), 'line');
+      styleRow(wf.addRow(['Cash out — operating, project costs & VAT paid'].concat(t.out.map(v=>-v)).concat([-sumA_(t.out)])), 'line');
       styleRow(wf.addRow(['Net cash flow'].concat(t.net).concat([sumA_(t.net)])), 'total');
       styleRow(wf.addRow(['Closing balance (plan)'].concat(t.closing).concat([t.closing[11]])), 'dept');
       if(t.actClosing){ wf.addRow([]);
@@ -3502,7 +3504,7 @@ function pcRenderEditor_(){
       <label style="font-weight:500; margin-left:14px;"><input type="radio" name="pcCm" ${manual?'checked':''} onchange="pcCostManual_()"> Manual per month</label></div>
     ${manual ? `<div style="display:grid; grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:6px; margin-top:8px;">${months.map(k=>`<div style="font-size:11px; color:var(--muted);">${k}<input type="text" inputmode="decimal" class="mono" value="${fmtIn_(d.costMonthly[k])}" style="width:100%; padding:4px 6px;" onchange="PROJ.editing.data.costMonthly['${k}']=parseNum_(this.value)||0; pcRenderEditor_()"></div>`).join('')}</div>${small('Only the proportions matter — they are applied to the cost budget total.')}` : ''}
     ${h('4) Actual supplier payments <span style="font-weight:500; color:var(--muted);">— once you enter any row here it replaces the estimate in section 3</span>')}
-    ${small('One row per payment: account, month paid, amount. Tick "incl. VAT" for a local supplier: the VAT part is treated as input VAT and reduces the VAT you pay for that quarter. Withholding tax % is taken out of the amount (on the amount excl. VAT) and paid to the tax authority the following month — the total cash out stays the same.')}
+    ${small('One row per payment: account, month paid, amount. Tick "incl. VAT" for a local supplier: the VAT part is treated as input VAT and reduces the VAT you pay for that quarter. Withholding tax % is calculated on the amount excl. VAT and is paid to the tax authority the following month, <b>on top of</b> the supplier payment (it appears as a second payment in the next month).')}
     <table style="margin-top:6px;">${(d.payments||[]).map((x,i)=>`<tr><td><input type="text" list="pcGl" value="${(x.gl||'').replace(/"/g,'&quot;')}" placeholder="Account" style="min-width:260px;" onchange="PROJ.editing.data.payments[${i}].gl=this.value"></td><td><input type="month" value="${x.ym||''}" onchange="PROJ.editing.data.payments[${i}].ym=this.value; pcRenderEditor_()"></td><td><input type="text" inputmode="decimal" class="mono" value="${fmtIn_(x.amount)}" style="width:140px;" onchange="PROJ.editing.data.payments[${i}].amount=parseNum_(this.value)||0; pcRenderEditor_()"></td><td><label style="font-size:13px;"><input type="checkbox" ${x.vat?'checked':''} onchange="PROJ.editing.data.payments[${i}].vat=this.checked; pcRenderEditor_()"> incl. VAT</label></td><td><label style="font-size:13px;">WHT % <input type="text" inputmode="decimal" class="mono" value="${x.wht||''}" style="width:55px;" onchange="PROJ.editing.data.payments[${i}].wht=parseNum_(this.value)||0; pcRenderEditor_()"></label></td><td><button class="btn ghost" style="padding:2px 9px;" onclick="PROJ.editing.data.payments.splice(${i},1); pcRenderEditor_()">✕</button></td></tr>`).join('')}</table>
     <button class="btn ghost" style="margin-top:6px;" onclick="PROJ.editing.data.payments.push({gl:'',ym:'${d.start||''}',amount:0,vat:false,wht:0}); pcRenderEditor_()">+ Add payment</button>
     ${(d.payments||[]).length ? small('Total payments (excl. VAT): '+fmt(sumA_((d.payments||[]).map(x=>(Number(x.amount)||0)/(x.vat?1+vatRate_():1))))+' · input VAT: '+fmt(sumA_((d.payments||[]).filter(x=>x.vat).map(x=>(Number(x.amount)||0)-(Number(x.amount)||0)/(1+vatRate_()))))) : ''}
